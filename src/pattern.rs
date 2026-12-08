@@ -292,26 +292,64 @@ pub struct SearchMatches<'a, L: Language> {
     pub ast: Option<Cow<'a, PatternAst<L>>>,
 }
 
+impl<L: Language> Pattern<L> {
+    pub(crate) fn root_operator(&self) -> Option<L::Discriminant> {
+        match self.ast.last().unwrap() {
+            ENodeOrVar::ENode(node) => Some(node.discriminant()),
+            ENodeOrVar::Var(_) => None,
+        }
+    }
+
+    pub(crate) fn search_eclasses_with_limit<A: Analysis<L>>(
+        &self,
+        egraph: &EGraph<L, A>,
+        eclasses: impl IntoIterator<Item = Id>,
+        limit: usize,
+    ) -> Vec<SearchMatches<'_, L>> {
+        let mut machine = machine::Machine::default();
+        rewrite::search_eclasses_with_limit(eclasses, limit, |id, limit| {
+            self.search_eclass_with_machine(egraph, id, limit, &mut machine)
+        })
+    }
+
+    fn search_eclass_with_machine<A: Analysis<L>>(
+        &self,
+        egraph: &EGraph<L, A>,
+        eclass: Id,
+        limit: usize,
+        machine: &mut machine::Machine,
+    ) -> Option<SearchMatches<'_, L>> {
+        let substs = self
+            .program
+            .run_with_machine(egraph, eclass, limit, machine);
+        if substs.is_empty() {
+            None
+        } else {
+            Some(SearchMatches {
+                eclass,
+                substs,
+                ast: Some(Cow::Borrowed(&self.ast)),
+            })
+        }
+    }
+}
+
 impl<L: Language, A: Analysis<L>> Searcher<L, A> for Pattern<L> {
     fn get_pattern_ast(&self) -> Option<&PatternAst<L>> {
         Some(&self.ast)
     }
 
+    fn as_pattern(&self) -> Option<&Pattern<L>> {
+        Some(self)
+    }
+
     fn search_with_limit(&self, egraph: &EGraph<L, A>, limit: usize) -> Vec<SearchMatches<'_, L>> {
-        match self.ast.last().unwrap() {
-            ENodeOrVar::ENode(e) => {
-                let key = e.discriminant();
-                match egraph.classes_for_op(&key) {
-                    None => vec![],
-                    Some(ids) => rewrite::search_eclasses_with_limit(self, egraph, ids, limit),
-                }
-            }
-            ENodeOrVar::Var(_) => rewrite::search_eclasses_with_limit(
-                self,
-                egraph,
-                egraph.classes().map(|e| e.id),
-                limit,
-            ),
+        match self.root_operator() {
+            Some(op) => match egraph.classes_for_op(&op) {
+                None => vec![],
+                Some(ids) => self.search_eclasses_with_limit(egraph, ids, limit),
+            },
+            None => self.search_eclasses_with_limit(egraph, egraph.classes().map(|e| e.id), limit),
         }
     }
 
@@ -321,17 +359,7 @@ impl<L: Language, A: Analysis<L>> Searcher<L, A> for Pattern<L> {
         eclass: Id,
         limit: usize,
     ) -> Option<SearchMatches<'_, L>> {
-        let substs = self.program.run_with_limit(egraph, eclass, limit);
-        if substs.is_empty() {
-            None
-        } else {
-            let ast = Some(Cow::Borrowed(&self.ast));
-            Some(SearchMatches {
-                eclass,
-                substs,
-                ast,
-            })
-        }
+        self.search_eclass_with_machine(egraph, eclass, limit, &mut machine::Machine::default())
     }
 
     fn vars(&self) -> Vec<Var> {
@@ -498,6 +526,34 @@ mod tests {
         assert_eq!(n_matches("(f ?x (g ?y))))"), 2);
         assert_eq!(n_matches("(f ?x (g ?x))))"), 1);
         assert_eq!(n_matches("(h ?x 0 0)"), 1);
+    }
+
+    #[test]
+    fn search_batch_reuses_scratch_without_leaking_matches() {
+        let mut egraph = EGraph::default();
+        let first = egraph.add_expr(&"(f (g a) (h a))".parse().unwrap());
+        let miss = egraph.add_expr(&"(f (g a) (h b))".parse().unwrap());
+        let second = egraph.add_expr(&"(f (g b) (h b))".parse().unwrap());
+        egraph.rebuild();
+
+        let pattern: Pattern<S> = "(f (g ?x) (h ?x))".parse().unwrap();
+        let candidates = [first, miss, second];
+        let expected: Vec<_> = candidates
+            .iter()
+            .filter_map(|&id| pattern.search_eclass(&egraph, id))
+            .collect();
+        assert_eq!(expected.len(), 2);
+        assert_ne!(expected[0].substs, expected[1].substs);
+
+        for limit in [0, 1, 2, usize::MAX] {
+            let matches = pattern.search_eclasses_with_limit(&egraph, candidates, limit);
+            assert_eq!(matches.len(), limit.min(expected.len()));
+            for (actual, expected) in matches.iter().zip(&expected) {
+                assert_eq!(actual.eclass, expected.eclass);
+                assert_eq!(actual.substs, expected.substs);
+                assert_eq!(actual.ast, expected.ast);
+            }
+        }
     }
 
     #[test]

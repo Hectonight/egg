@@ -5,6 +5,11 @@ use log::*;
 
 use crate::*;
 
+#[cfg(feature = "parallel")]
+mod parallel;
+#[cfg(feature = "parallel")]
+pub use parallel::ChunkedSearchScheduler;
+
 /** Faciliates running rewrites over an [`EGraph`].
 
 One use for [`EGraph`]s is as the basis of a rewriting system.

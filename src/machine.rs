@@ -5,7 +5,7 @@ use core::result;
 type Result = result::Result<(), ()>;
 
 #[derive(Default)]
-struct Machine {
+pub(crate) struct Machine {
     reg: Vec<Id>,
     // a buffer to re-use for lookups
     lookup: Vec<Id>,
@@ -293,11 +293,19 @@ impl<L: Language> Program<L> {
         compiler.extract()
     }
 
-    pub fn run_with_limit<A>(
+    pub fn run_with_limit<A>(&self, egraph: &EGraph<L, A>, eclass: Id, limit: usize) -> Vec<Subst>
+    where
+        A: Analysis<L>,
+    {
+        self.run_with_machine(egraph, eclass, limit, &mut Machine::default())
+    }
+
+    pub(crate) fn run_with_machine<A>(
         &self,
         egraph: &EGraph<L, A>,
         eclass: Id,
         mut limit: usize,
+        machine: &mut Machine,
     ) -> Vec<Subst>
     where
         A: Analysis<L>,
@@ -308,8 +316,10 @@ impl<L: Language> Program<L> {
             return vec![];
         }
 
-        let mut machine = Machine::default();
-        assert_eq!(machine.reg.len(), 0);
+        // A previous candidate may have stopped midway through matching.
+        // Reset the contents while retaining the allocated capacity.
+        machine.reg.clear();
+        machine.lookup.clear();
         machine.reg.push(eclass);
 
         let mut matches = Vec::new();

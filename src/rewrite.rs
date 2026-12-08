@@ -137,24 +137,17 @@ impl<'a, L: Language, N: Analysis<L>> RewriteBorrow<'a, L, N> {
 }
 
 /// Searches the given list of e-classes with a limit.
-pub(crate) fn search_eclasses_with_limit<'a, I, S, L, N>(
-    searcher: &'a S,
-    egraph: &EGraph<L, N>,
-    eclasses: I,
+pub(crate) fn search_eclasses_with_limit<'a, L: Language>(
+    eclasses: impl IntoIterator<Item = Id>,
     mut limit: usize,
-) -> Vec<SearchMatches<'a, L>>
-where
-    L: Language,
-    N: Analysis<L>,
-    S: Searcher<L, N> + ?Sized,
-    I: IntoIterator<Item = Id>,
-{
+    mut search_eclass: impl FnMut(Id, usize) -> Option<SearchMatches<'a, L>>,
+) -> Vec<SearchMatches<'a, L>> {
     let mut ms = vec![];
     for eclass in eclasses {
         if limit == 0 {
             break;
         }
-        match searcher.search_eclass_with_limit(egraph, eclass, limit) {
+        match search_eclass(eclass, limit) {
             None => continue,
             Some(m) => {
                 let len = m.substs.len();
@@ -209,7 +202,9 @@ where
     ///
     /// [`search`]: Searcher::search
     fn search_with_limit(&self, egraph: &EGraph<L, N>, limit: usize) -> Vec<SearchMatches<'_, L>> {
-        search_eclasses_with_limit(self, egraph, egraph.classes().map(|e| e.id), limit)
+        search_eclasses_with_limit(egraph.classes().map(|e| e.id), limit, |id, limit| {
+            self.search_eclass_with_limit(egraph, id, limit)
+        })
     }
 
     /// Returns the number of matches in the e-graph
@@ -219,6 +214,15 @@ where
 
     /// For patterns, return the ast directly as a reference
     fn get_pattern_ast(&self) -> Option<&PatternAst<L>> {
+        None
+    }
+
+    /// Returns the equivalent built-in [`Pattern`], if one is available.
+    ///
+    /// Return `Some` only when replacing this searcher's whole-graph search
+    /// with the pattern's search preserves its results, order, and explanation
+    /// data. Searchers that override pattern matching can leave this as `None`.
+    fn as_pattern(&self) -> Option<&Pattern<L>> {
         None
     }
 

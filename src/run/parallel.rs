@@ -1,0 +1,286 @@
+use core::num::NonZeroUsize;
+
+use rayon::prelude::*;
+
+use super::*;
+
+/// A [`RewriteScheduler`] that splits large pattern searches across Rayon workers.
+///
+/// The default scheduler splits a rule at 256 candidate e-classes, into chunks
+/// of up to 128. It searches smaller rules and searchers without a concrete
+/// [`Pattern`] root serially. Rewrite application and rebuilding are serial.
+/// Select this scheduler with [`Runner::with_scheduler`].
+#[derive(Debug)]
+pub struct ChunkedSearchScheduler {
+    min_candidates: NonZeroUsize,
+    chunk_size: NonZeroUsize,
+}
+
+impl ChunkedSearchScheduler {
+    /// Set the minimum candidate count and maximum candidates per chunk.
+    /// A search must have at least two chunks to run in parallel.
+    pub fn new(min_candidates: NonZeroUsize, chunk_size: NonZeroUsize) -> Self {
+        Self {
+            min_candidates,
+            chunk_size,
+        }
+    }
+
+    fn should_split(&self, candidates: usize) -> bool {
+        candidates >= self.min_candidates.get() && candidates > self.chunk_size.get()
+    }
+}
+
+impl Default for ChunkedSearchScheduler {
+    fn default() -> Self {
+        Self::new(
+            NonZeroUsize::new(256).unwrap(),
+            NonZeroUsize::new(128).unwrap(),
+        )
+    }
+}
+
+impl<L, N> RewriteScheduler<L, N> for ChunkedSearchScheduler
+where
+    L: Language + Send + Sync,
+    L::Discriminant: Send + Sync,
+    N: Analysis<L> + Send + Sync,
+    N::Data: Send + Sync,
+{
+    fn search_rewrites<'a>(
+        &mut self,
+        iteration: usize,
+        egraph: &EGraph<L, N>,
+        rewrites: &[&'a Rewrite<L, N>],
+        limits: &RunnerLimits,
+    ) -> RunnerResult<Vec<Vec<SearchMatches<'a, L>>>> {
+        if rayon::current_num_threads() == 1 {
+            return SimpleScheduler.search_rewrites(iteration, egraph, rewrites, limits);
+        }
+
+        let mut matches = Vec::with_capacity(rewrites.len());
+        let mut pending = Vec::new();
+        for (rule_index, rewrite) in rewrites.iter().enumerate() {
+            let rule_matches = if let Some(pattern) = rewrite.searcher.as_pattern()
+                && let Some(op) = pattern.root_operator()
+            {
+                match egraph.classes_for_op(&op) {
+                    Some(ids) if self.should_split(ids.len()) => {
+                        pending.push((rule_index, pattern, ids.collect::<Vec<_>>()));
+                        matches.push(Vec::new());
+                        continue;
+                    }
+                    Some(ids) => pattern.search_eclasses_with_limit(egraph, ids, usize::MAX),
+                    None => Vec::new(),
+                }
+            } else {
+                rewrite.search(egraph)
+            };
+
+            matches.push(rule_matches);
+            limits.check_limits(iteration, egraph)?;
+        }
+
+        if pending.is_empty() {
+            return Ok(matches);
+        }
+
+        // Indexed collection keeps chunks in the same order as serial search.
+        let jobs: Vec<_> = pending
+            .iter()
+            .flat_map(|(rule_index, pattern, ids)| {
+                ids.chunks(self.chunk_size.get())
+                    .map(move |chunk| (*rule_index, *pattern, chunk))
+            })
+            .collect();
+        let results = jobs
+            .into_par_iter()
+            .map(|(rule_index, pattern, chunk)| {
+                limits.check_limits(iteration, egraph)?;
+                let found =
+                    pattern.search_eclasses_with_limit(egraph, chunk.iter().copied(), usize::MAX);
+                limits.check_limits(iteration, egraph)?;
+                Ok((rule_index, found))
+            })
+            .collect::<RunnerResult<Vec<_>>>()?;
+
+        for (rule_index, found) in results {
+            matches[rule_index].extend(found);
+        }
+        Ok(matches)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Graph = EGraph<SymbolLang, ()>;
+    type Rule = Rewrite<SymbolLang, ()>;
+
+    fn pool(threads: usize) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn split_requires_minimum_and_multiple_chunks() {
+        let scheduler = ChunkedSearchScheduler::default();
+        assert!(!scheduler.should_split(255));
+        assert!(scheduler.should_split(256));
+        assert!(scheduler.should_split(257));
+
+        let scheduler = ChunkedSearchScheduler::new(2.try_into().unwrap(), 3.try_into().unwrap());
+        assert!(!scheduler.should_split(3));
+        assert!(scheduler.should_split(4));
+    }
+
+    // Exposing a PatternAst for printing or proofs does not opt into Pattern's search.
+    struct SkipPattern(Pattern<SymbolLang>);
+
+    impl Searcher<SymbolLang, ()> for SkipPattern {
+        fn search_eclass_with_limit(
+            &self,
+            _: &Graph,
+            _: Id,
+            _: usize,
+        ) -> Option<SearchMatches<'_, SymbolLang>> {
+            panic!("custom whole-graph search should not be replaced")
+        }
+
+        fn search_with_limit(&self, _: &Graph, _: usize) -> Vec<SearchMatches<'_, SymbolLang>> {
+            Vec::new()
+        }
+
+        fn get_pattern_ast(&self) -> Option<&PatternAst<SymbolLang>> {
+            Some(&self.0.ast)
+        }
+
+        fn vars(&self) -> Vec<Var> {
+            self.0.vars()
+        }
+    }
+
+    #[test]
+    fn ordered_matches_agree_with_serial() {
+        let mut graph = Graph::default();
+        for index in 0..=256 {
+            graph.add_expr(&format!("(f x{index})").parse().unwrap());
+            graph.add_expr(&format!("(g x{index})").parse().unwrap());
+        }
+        let first = graph.add_expr(&"(f x0)".parse().unwrap());
+        let other = graph.add_expr(&"(f other)".parse().unwrap());
+        graph.union(first, other);
+        graph.add_expr(&"(small x0)".parse().unwrap());
+        graph.rebuild();
+        let rules: [Rule; 6] = [
+            rewrite!("f"; "(f ?x)" => "(f-out ?x)"),
+            rewrite!("small"; "(small ?x)" => "?x"),
+            rewrite!("missing"; "(missing ?x)" => "?x"),
+            rewrite!("g"; "(g ?x)" => "(g-out ?x)"),
+            rewrite!("variable"; "?x" => "?x"),
+            Rewrite::new(
+                "custom",
+                SkipPattern("(f ?x)".parse().unwrap()),
+                "?x".parse::<Pattern<SymbolLang>>().unwrap(),
+            )
+            .unwrap(),
+        ];
+        let rules = rules.iter().collect::<Vec<_>>();
+        let mut runner = Runner::<SymbolLang, ()>::default();
+        runner.try_start();
+        let limits = &runner.limits;
+        let expected = SimpleScheduler
+            .search_rewrites(0, &graph, &rules, limits)
+            .unwrap();
+        assert_eq!(expected[0].len(), 257);
+        assert!(expected[0].iter().any(|found| found.substs.len() == 2));
+        assert_eq!(expected[1].len(), 1);
+        assert!(expected[2].is_empty());
+        assert_eq!(expected[3].len(), 257);
+        assert_eq!(expected[4].len(), graph.number_of_classes());
+        assert!(expected[5].is_empty());
+
+        for threads in [1, 2] {
+            let actual = pool(threads).install(|| {
+                ChunkedSearchScheduler::default()
+                    .search_rewrites(0, &graph, &rules, limits)
+                    .unwrap()
+            });
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.len(), expected.len());
+                for (actual, expected) in actual.iter().zip(expected) {
+                    assert_eq!(actual.eclass, expected.eclass);
+                    assert_eq!(actual.substs, expected.substs);
+                    assert_eq!(actual.ast, expected.ast);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saturation_and_explanation_agree_with_serial() {
+        let rules: [Rule; 2] = [
+            rewrite!("f-to-g"; "(f ?x)" => "(g ?x)"),
+            rewrite!("g-to-value"; "(g ?x)" => "?x"),
+        ];
+        let roots = ["(f a)", "(f b)", "(f c)"].map(|expr| expr.parse().unwrap());
+        let value = "a".parse().unwrap();
+        let make_runner = || {
+            let runner = Runner::<SymbolLang, ()>::default().with_explanations_enabled();
+            roots
+                .iter()
+                .fold(runner, |runner, expr| runner.with_expr(expr))
+        };
+        let result = |mut runner: Runner<SymbolLang, ()>| {
+            assert!(matches!(runner.stop_reason, Some(StopReason::Saturated)));
+            let mut proof = runner.explain_equivalence(&roots[0], &value);
+            proof.check_proof(&rules);
+            (
+                runner.iterations.len(),
+                runner.egraph.number_of_classes(),
+                runner.egraph.total_size(),
+                proof.get_flat_string(),
+            )
+        };
+        let serial = result(make_runner().with_scheduler(SimpleScheduler).run(&rules));
+        let parallel = pool(2).install(|| {
+            let scheduler =
+                ChunkedSearchScheduler::new(2.try_into().unwrap(), 2.try_into().unwrap());
+            result(make_runner().with_scheduler(scheduler).run(&rules))
+        });
+        assert_eq!(parallel, serial);
+    }
+
+    #[test]
+    fn limit_during_search_prevents_application() {
+        let rules: [Rule; 1] = [rewrite!("f-to-g"; "(f ?x)" => "(g ?x)")];
+        pool(2).install(|| {
+            let runner = Runner::<SymbolLang, ()>::default()
+                .with_expr(&"(f a)".parse().unwrap())
+                .with_expr(&"(f b)".parse().unwrap())
+                .with_scheduler(ChunkedSearchScheduler::new(
+                    2.try_into().unwrap(),
+                    1.try_into().unwrap(),
+                ))
+                .with_hook(|runner| {
+                    // Lower the limit after the runner's initial check so the
+                    // scheduler encounters it during search.
+                    runner.limits.node_limit = 0;
+                    Ok(())
+                })
+                .run(&rules);
+            assert!(matches!(runner.stop_reason, Some(StopReason::NodeLimit(4))));
+            assert!(runner.iterations[0].applied.is_empty());
+            assert!(
+                runner
+                    .egraph
+                    .lookup_expr(&"(g a)".parse().unwrap())
+                    .is_none()
+            );
+        });
+    }
+}
