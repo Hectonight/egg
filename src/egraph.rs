@@ -140,7 +140,7 @@ impl<L: Language, N: Analysis<L>> EGraph<L, N> {
     pub fn classes_for_op(
         &self,
         op: &L::Discriminant,
-    ) -> Option<impl ExactSizeIterator<Item = Id> + '_> {
+    ) -> Option<impl ExactSizeIterator<Item = Id> + '_ + use<'_, L, N>> {
         self.classes_by_op.get(op).map(|s| s.iter().copied())
     }
 

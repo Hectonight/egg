@@ -1,14 +1,18 @@
 use core::num::NonZeroUsize;
+use core::ops::Range;
 
 use rayon::prelude::*;
 
 use super::*;
 
-/// A [`RewriteScheduler`] that splits large pattern searches across Rayon workers.
+/// A [`RewriteScheduler`] that distributes whole pattern searches and chunks
+/// of large pattern searches across Rayon workers.
 ///
-/// The default scheduler splits a rule at 256 candidate e-classes, into chunks
-/// of up to 128. It searches smaller rules and searchers without a concrete
-/// [`Pattern`] root serially. Rewrite application and rebuilding are serial.
+/// With at least 256 candidate e-classes across eligible rules and multiple
+/// jobs, the default scheduler runs a parallel batch. Rules with at least
+/// 256 candidates are split into chunks of up to 128. Other concrete-root
+/// patterns join the batch as whole-rule jobs. Searchers without a concrete
+/// [`Pattern`] root run serially. Rewrite application and rebuilding are serial.
 /// Select this scheduler with [`Runner::with_scheduler`].
 #[derive(Debug)]
 pub struct ChunkedSearchScheduler {
@@ -17,8 +21,9 @@ pub struct ChunkedSearchScheduler {
 }
 
 impl ChunkedSearchScheduler {
-    /// Set the minimum candidate count and maximum candidates per chunk.
-    /// A search must have at least two chunks to run in parallel.
+    /// Set the minimum candidate count for a parallel batch or a split rule,
+    /// and the maximum candidates per chunk of a split rule. A batch must have
+    /// at least two jobs to run in parallel.
     pub fn new(min_candidates: NonZeroUsize, chunk_size: NonZeroUsize) -> Self {
         Self {
             min_candidates,
@@ -29,6 +34,10 @@ impl ChunkedSearchScheduler {
     fn should_split(&self, candidates: usize) -> bool {
         candidates >= self.min_candidates.get() && candidates > self.chunk_size.get()
     }
+
+    fn should_dispatch(&self, total: usize, nonempty_rules: usize, largest: usize) -> bool {
+        total >= self.min_candidates.get() && (nonempty_rules >= 2 || self.should_split(largest))
+    }
 }
 
 impl Default for ChunkedSearchScheduler {
@@ -38,6 +47,11 @@ impl Default for ChunkedSearchScheduler {
             NonZeroUsize::new(128).unwrap(),
         )
     }
+}
+
+enum JobCandidates<I> {
+    Whole(I),
+    Chunk(Range<usize>),
 }
 
 impl<L, N> RewriteScheduler<L, N> for ChunkedSearchScheduler
@@ -58,54 +72,95 @@ where
             return SimpleScheduler.search_rewrites(iteration, egraph, rewrites, limits);
         }
 
-        let mut matches = Vec::with_capacity(rewrites.len());
-        let mut pending = Vec::new();
-        for (rule_index, rewrite) in rewrites.iter().enumerate() {
-            let rule_matches = if let Some(pattern) = rewrite.searcher.as_pattern()
-                && let Some(op) = pattern.root_operator()
-            {
-                match egraph.classes_for_op(&op) {
-                    Some(ids) if self.should_split(ids.len()) => {
-                        pending.push((rule_index, pattern, ids.collect::<Vec<_>>()));
-                        matches.push(Vec::new());
-                        continue;
+        let mut total = 0usize;
+        let mut largest = 0;
+        let mut nonempty_rules = 0;
+        let mut split_candidates = 0;
+        let indexed: Vec<_> = rewrites
+            .iter()
+            .map(|rewrite| {
+                let pattern = rewrite.searcher.as_pattern()?;
+                let op = pattern.root_operator()?;
+                let ids = egraph.classes_for_op(&op);
+                if let Some(ids) = &ids {
+                    let count = ids.len();
+                    total = total.saturating_add(count);
+                    largest = largest.max(count);
+                    nonempty_rules += usize::from(count > 0);
+                    if self.should_split(count) {
+                        split_candidates += count;
                     }
-                    Some(ids) => pattern.search_eclasses_with_limit(egraph, ids, usize::MAX),
-                    None => Vec::new(),
                 }
-            } else {
-                rewrite.search(egraph)
+                Some((pattern, ids))
+            })
+            .collect();
+        let parallel = self.should_dispatch(total, nonempty_rules, largest);
+
+        let mut matches = Vec::with_capacity(rewrites.len());
+        let mut jobs = Vec::new();
+        let mut chunk_ids = Vec::with_capacity(split_candidates);
+        for (rule_index, (rewrite, plan)) in rewrites.iter().zip(indexed).enumerate() {
+            let rule_matches = match plan {
+                Some((pattern, Some(ids))) if parallel && self.should_split(ids.len()) => {
+                    // Ranges let all chunks share one backing allocation.
+                    let start = chunk_ids.len();
+                    chunk_ids.extend(ids);
+                    let end = chunk_ids.len();
+                    let chunk_size = self.chunk_size.get();
+                    jobs.extend((start..end).step_by(chunk_size).map(|start| {
+                        let range = start..start.saturating_add(chunk_size).min(end);
+                        (rule_index, pattern, JobCandidates::Chunk(range))
+                    }));
+                    matches.push(Vec::new());
+                    continue;
+                }
+                Some((pattern, Some(ids))) if parallel && ids.len() > 0 => {
+                    jobs.push((rule_index, pattern, JobCandidates::Whole(ids)));
+                    matches.push(Vec::new());
+                    continue;
+                }
+                Some((pattern, Some(ids))) => {
+                    pattern.search_eclasses_with_limit(egraph, ids, usize::MAX)
+                }
+                Some((_, None)) => Vec::new(),
+                None => rewrite.search(egraph),
             };
 
             matches.push(rule_matches);
             limits.check_limits(iteration, egraph)?;
         }
 
-        if pending.is_empty() {
+        if jobs.is_empty() {
             return Ok(matches);
         }
 
-        // Indexed collection keeps chunks in the same order as serial search.
-        let jobs: Vec<_> = pending
-            .iter()
-            .flat_map(|(rule_index, pattern, ids)| {
-                ids.chunks(self.chunk_size.get())
-                    .map(move |chunk| (*rule_index, *pattern, chunk))
-            })
-            .collect();
+        // Indexed collection preserves rule and chunk order.
         let results = jobs
             .into_par_iter()
-            .map(|(rule_index, pattern, chunk)| {
+            .map(|(rule_index, pattern, candidates)| {
                 limits.check_limits(iteration, egraph)?;
-                let found =
-                    pattern.search_eclasses_with_limit(egraph, chunk.iter().copied(), usize::MAX);
+                let found = match candidates {
+                    JobCandidates::Whole(ids) => {
+                        pattern.search_eclasses_with_limit(egraph, ids, usize::MAX)
+                    }
+                    JobCandidates::Chunk(range) => pattern.search_eclasses_with_limit(
+                        egraph,
+                        chunk_ids[range].iter().copied(),
+                        usize::MAX,
+                    ),
+                };
                 limits.check_limits(iteration, egraph)?;
                 Ok((rule_index, found))
             })
             .collect::<RunnerResult<Vec<_>>>()?;
 
         for (rule_index, found) in results {
-            matches[rule_index].extend(found);
+            let rule_matches = &mut matches[rule_index];
+            if rule_matches.is_empty() {
+                *rule_matches = found;
+            } else {
+                rule_matches.extend(found);
+            }
         }
         Ok(matches)
     }
@@ -135,6 +190,19 @@ mod tests {
         let scheduler = ChunkedSearchScheduler::new(2.try_into().unwrap(), 3.try_into().unwrap());
         assert!(!scheduler.should_split(3));
         assert!(scheduler.should_split(4));
+    }
+
+    #[test]
+    fn dispatch_counts_whole_rules_and_chunks() {
+        let scheduler = ChunkedSearchScheduler::default();
+        assert!(!scheduler.should_dispatch(255, 2, 128));
+        assert!(scheduler.should_dispatch(256, 2, 128));
+        assert!(scheduler.should_dispatch(256, 1, 256));
+
+        let wide_chunks =
+            ChunkedSearchScheduler::new(256.try_into().unwrap(), 512.try_into().unwrap());
+        assert!(!wide_chunks.should_dispatch(256, 1, 256));
+        assert!(wide_chunks.should_dispatch(257, 2, 256));
     }
 
     // Exposing a PatternAst for printing or proofs does not opt into Pattern's search.
@@ -203,9 +271,15 @@ mod tests {
         assert_eq!(expected[4].len(), graph.number_of_classes());
         assert!(expected[5].is_empty());
 
-        for threads in [1, 2] {
+        let whole_rules =
+            ChunkedSearchScheduler::new(256.try_into().unwrap(), 512.try_into().unwrap());
+        for (threads, mut scheduler) in [
+            (1, ChunkedSearchScheduler::default()),
+            (2, ChunkedSearchScheduler::default()),
+            (2, whole_rules),
+        ] {
             let actual = pool(threads).install(|| {
-                ChunkedSearchScheduler::default()
+                scheduler
                     .search_rewrites(0, &graph, &rules, limits)
                     .unwrap()
             });
