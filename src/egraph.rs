@@ -11,6 +11,35 @@ use serde::{Deserialize, Serialize};
 
 use log::*;
 
+/// Selects how rebuild cleans up e-classes after processing pending unions.
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClassCleanupMode {
+    /// Use the original serial cleanup.
+    #[default]
+    Original,
+    /// Clean up chunks of e-classes sequentially.
+    ChunkedSerial,
+    /// Clean up independent chunks of e-classes with Rayon.
+    ChunkedParallel,
+}
+
+/// Cumulative times in the two main phases of rebuild.
+#[cfg(feature = "parallel")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RebuildPhaseTimes {
+    /// Time processing pending congruences and analysis updates.
+    pub process_unions: Duration,
+    /// Time cleaning e-class node vectors and refreshing the operator index.
+    pub rebuild_classes: Duration,
+}
+
+#[cfg(feature = "parallel")]
+type ClassCleanup<L, N> = fn(&mut EGraph<L, N>) -> usize;
+
+#[cfg(feature = "parallel")]
+const CLASS_CLEANUP_CHUNK_SIZE: usize = 1024;
+
 /** A data structure to keep track of equalities between expressions.
 
 Check out the [background tutorial](crate::tutorials::_01_background)
@@ -57,6 +86,12 @@ pub struct EGraph<L: Language, N: Analysis<L>> {
     /// The `Explain` used to explain equivalences in this `EGraph`.
     pub(crate) explain: Option<Explain<L>>,
     unionfind: UnionFind,
+    #[cfg(feature = "parallel")]
+    #[cfg_attr(feature = "serde-1", serde(skip, default = "Option::default"))]
+    class_cleanup: Option<ClassCleanup<L, N>>,
+    #[cfg(feature = "parallel")]
+    #[cfg_attr(feature = "serde-1", serde(skip))]
+    rebuild_phase_times: Option<RebuildPhaseTimes>,
     /// Stores the original node represented by each non-canonical id
     nodes: Vec<L>,
     /// Stores each enode's `Id`, not the `Id` of the eclass.
@@ -116,6 +151,10 @@ impl<L: Language, N: Analysis<L>> EGraph<L, N> {
             analysis,
             classes: Default::default(),
             unionfind: Default::default(),
+            #[cfg(feature = "parallel")]
+            class_cleanup: None,
+            #[cfg(feature = "parallel")]
+            rebuild_phase_times: None,
             nodes: Default::default(),
             clean: false,
             explain: None,
@@ -124,6 +163,18 @@ impl<L: Language, N: Analysis<L>> EGraph<L, N> {
             analysis_pending: Default::default(),
             classes_by_op: Default::default(),
         }
+    }
+
+    /// Enables timing of the two rebuild phases and resets the accumulated times.
+    #[cfg(feature = "parallel")]
+    pub fn enable_rebuild_phase_timing(&mut self) {
+        self.rebuild_phase_times = Some(RebuildPhaseTimes::default());
+    }
+
+    /// Returns the accumulated rebuild phase timings if timing is enabled.
+    #[cfg(feature = "parallel")]
+    pub fn rebuild_phase_times(&self) -> Option<RebuildPhaseTimes> {
+        self.rebuild_phase_times
     }
 
     /// Returns an iterator over the eclasses in the egraph.
@@ -641,6 +692,10 @@ where
             analysis: self.map_analysis(src_egraph.analysis),
             explain: None,
             unionfind: src_egraph.unionfind,
+            #[cfg(feature = "parallel")]
+            class_cleanup: None,
+            #[cfg(feature = "parallel")]
+            rebuild_phase_times: None,
             memo: src_egraph.memo.into_iter().map(kv_map).collect(),
             pending: src_egraph.pending,
             nodes: src_egraph
@@ -1258,6 +1313,97 @@ impl<L: Language + Display, N: Analysis<L>> EGraph<L, N> {
 }
 
 // All the rebuilding stuff
+fn cleanup_class_nodes<L: Language>(nodes: &mut Vec<L>, mut find: impl FnMut(Id) -> Id) -> usize {
+    let old_len = nodes.len();
+    for node in nodes.iter_mut() {
+        node.update_children(&mut find);
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    old_len - nodes.len()
+}
+
+fn for_each_class_operator<L: Language>(nodes: &[L], mut add: impl FnMut(L::Discriminant)) {
+    let mut nodes = nodes.iter();
+    if let Some(mut prev) = nodes.next() {
+        add(prev.discriminant());
+        for node in nodes {
+            if !prev.matches(node) {
+                add(node.discriminant());
+                prev = node;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl<L: Language + Send, N: Analysis<L>> EGraph<L, N>
+where
+    L::Discriminant: Send,
+{
+    /// Selects a class cleanup mode for subsequent calls to [`EGraph::rebuild`].
+    ///
+    /// The chunked modes use the original cleanup for graphs with fewer than
+    /// 2,048 live classes.
+    pub fn with_class_cleanup_mode(mut self, mode: ClassCleanupMode) -> Self {
+        self.class_cleanup = match mode {
+            ClassCleanupMode::Original => None,
+            ClassCleanupMode::ChunkedSerial => Some(Self::rebuild_classes_chunked::<false>),
+            ClassCleanupMode::ChunkedParallel => Some(Self::rebuild_classes_chunked::<true>),
+        };
+        self
+    }
+
+    fn rebuild_classes_chunked<const PARALLEL: bool>(&mut self) -> usize {
+        use rayon::prelude::*;
+
+        if self.classes.len() < 2 * CLASS_CLEANUP_CHUNK_SIZE {
+            return self.rebuild_classes();
+        }
+
+        let uf = &self.unionfind;
+        let mut classes: Vec<_> = self
+            .classes
+            .values_mut()
+            .map(|class| (class.id, &mut class.nodes))
+            .collect();
+        let cleanup = |chunk: &mut [(Id, &mut Vec<L>)]| {
+            let mut trimmed = 0;
+            let mut operators = Vec::with_capacity(chunk.len());
+            for (class, nodes) in chunk {
+                trimmed += cleanup_class_nodes(nodes, |id| uf.find(id));
+                for_each_class_operator(nodes, |op| operators.push((op, *class)));
+            }
+            (trimmed, operators)
+        };
+
+        // Indexed collection preserves class-map order when publishing operators.
+        let cleaned: Vec<_> = if PARALLEL && rayon::current_num_threads() > 1 {
+            classes
+                .par_chunks_mut(CLASS_CLEANUP_CHUNK_SIZE)
+                .map(cleanup)
+                .collect()
+        } else {
+            classes
+                .chunks_mut(CLASS_CLEANUP_CHUNK_SIZE)
+                .map(cleanup)
+                .collect()
+        };
+
+        let mut classes_by_op = core::mem::take(&mut self.classes_by_op);
+        classes_by_op.values_mut().for_each(|ids| ids.clear());
+        let mut trimmed = 0;
+        for (chunk_trimmed, operators) in cleaned {
+            trimmed += chunk_trimmed;
+            for (op, class) in operators {
+                classes_by_op.entry(op).or_default().insert(class);
+            }
+        }
+        self.finish_class_cleanup(classes_by_op);
+        trimmed
+    }
+}
+
 impl<L: Language, N: Analysis<L>> EGraph<L, N> {
     #[inline(never)]
     fn rebuild_classes(&mut self) -> usize {
@@ -1268,45 +1414,24 @@ impl<L: Language, N: Analysis<L>> EGraph<L, N> {
         let uf = &mut self.unionfind;
 
         for class in self.classes.values_mut() {
-            let old_len = class.len();
-            class
-                .nodes
-                .iter_mut()
-                .for_each(|n| n.update_children(|id| uf.find_mut(id)));
-            class.nodes.sort_unstable();
-            class.nodes.dedup();
-
-            trimmed += old_len - class.nodes.len();
-
-            let mut add = |n: &L| {
-                classes_by_op
-                    .entry(n.discriminant())
-                    .or_default()
-                    .insert(class.id)
-            };
-
-            // we can go through the ops in order to dedup them, becaue we
-            // just sorted them
-            let mut nodes = class.nodes.iter();
-            if let Some(mut prev) = nodes.next() {
-                add(prev);
-                for n in nodes {
-                    if !prev.matches(n) {
-                        add(n);
-                        prev = n;
-                    }
-                }
-            }
+            trimmed += cleanup_class_nodes(&mut class.nodes, |id| uf.find_mut(id));
+            for_each_class_operator(&class.nodes, |op| {
+                classes_by_op.entry(op).or_default().insert(class.id);
+            });
         }
 
+        self.finish_class_cleanup(classes_by_op);
+        trimmed
+    }
+
+    fn finish_class_cleanup(&mut self, classes_by_op: HashMap<L::Discriminant, HashSet<Id>>) {
         #[cfg(debug_assertions)]
-        for ids in classes_by_op.values_mut() {
+        for ids in classes_by_op.values() {
             let unique: HashSet<Id> = ids.iter().copied().collect();
             assert_eq!(ids.len(), unique.len());
         }
 
         self.classes_by_op = classes_by_op;
-        trimmed
     }
 
     #[inline(never)]
@@ -1421,9 +1546,23 @@ impl<L: Language, N: Analysis<L>> EGraph<L, N> {
         let start = Instant::now();
 
         let n_unions = self.process_unions();
+        #[cfg(feature = "parallel")]
+        let unions_elapsed = self.rebuild_phase_times.is_some().then(|| start.elapsed());
+        #[cfg(feature = "parallel")]
+        let trimmed_nodes = match self.class_cleanup {
+            Some(cleanup) => cleanup(self),
+            None => self.rebuild_classes(),
+        };
+        #[cfg(not(feature = "parallel"))]
         let trimmed_nodes = self.rebuild_classes();
 
         let elapsed = start.elapsed();
+        #[cfg(feature = "parallel")]
+        if let (Some(times), Some(unions_elapsed)) = (&mut self.rebuild_phase_times, unions_elapsed)
+        {
+            times.process_unions += unions_elapsed;
+            times.rebuild_classes += elapsed.saturating_sub(unions_elapsed);
+        }
         info!(
             concat!(
                 "REBUILT! in {}.{:03}s\n",
@@ -1475,6 +1614,91 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn chunked_class_cleanup_matches_original() {
+        use SymbolLang as S;
+
+        for workers in [1, 4] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap()
+                .install(|| {
+                    for filler_classes in [0, 2 * CLASS_CLEANUP_CHUNK_SIZE + 17] {
+                        let mut graph = EGraph::<S, ()>::default();
+                        let [a, b] = ["a", "b"].map(|name| graph.add(S::leaf(name)));
+                        let [fa, fb] = [a, b].map(|id| graph.add(S::new("f", vec![id])));
+                        let g = graph.add(S::new("g", vec![a]));
+                        let binary_f = graph.add(S::new("f", vec![a, b]));
+                        graph.union(fa, g);
+                        graph.union(fa, binary_f);
+                        graph.union(a, b);
+                        for filler in 0..filler_classes {
+                            graph.add(S::leaf(format!("filler-{filler}")));
+                        }
+
+                        let mut original = graph.clone();
+                        assert!(original.class_cleanup.is_none());
+                        assert_eq!(original.rebuild(), 1);
+                        assert_eq!(original[fa].nodes.len(), 3);
+                        assert_eq!(original.find(fa), original.find(fb));
+
+                        for mode in [
+                            ClassCleanupMode::ChunkedSerial,
+                            ClassCleanupMode::ChunkedParallel,
+                        ] {
+                            let configured = graph.clone().with_class_cleanup_mode(mode);
+                            assert!(configured.clone().class_cleanup.is_some());
+                            let mut rebuilt = configured.clone();
+                            assert_eq!(rebuilt.rebuild(), 1);
+                            for index in 0..graph.nodes.len() {
+                                let id = Id::from(index);
+                                assert_eq!(rebuilt.find(id), original.find(id));
+                            }
+                            for (id, class) in &original.classes {
+                                assert_eq!(rebuilt.classes[id].nodes, class.nodes);
+                            }
+                            assert_eq!(rebuilt.classes_by_op, original.classes_by_op);
+                            for (op, expected) in &original.classes_by_op {
+                                let actual =
+                                    rebuilt.classes_for_op(op).unwrap().collect::<Vec<_>>();
+                                assert_eq!(actual, expected.iter().copied().collect::<Vec<_>>());
+                            }
+                            assert_eq!(rebuilt.rebuild(), 0);
+
+                            let mut for_trim_count = configured;
+                            assert_eq!(for_trim_count.process_unions(), 1);
+                            assert_eq!(
+                                for_trim_count.class_cleanup.unwrap()(&mut for_trim_count),
+                                1
+                            );
+                        }
+                    }
+                });
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn cleanup_can_restore_the_original_mode() {
+        let mut empty = EGraph::<SymbolLang, ()>::default()
+            .with_class_cleanup_mode(ClassCleanupMode::ChunkedParallel);
+        assert!(empty.rebuild_phase_times().is_none());
+        empty.enable_rebuild_phase_timing();
+        assert_eq!(empty.rebuild(), 0);
+        assert!(empty.rebuild_phase_times().is_some());
+        assert!(empty.classes_by_op.is_empty());
+
+        let mapped = SimpleLanguageMapper::<SymbolLang, ()>::default().map_egraph(empty.clone());
+        assert!(mapped.class_cleanup.is_none());
+        assert!(mapped.rebuild_phase_times().is_none());
+
+        let mut original = empty.with_class_cleanup_mode(ClassCleanupMode::Original);
+        assert!(original.class_cleanup.is_none());
+        assert_eq!(original.rebuild(), 0);
+    }
+
     #[test]
     fn simple_add() {
         use SymbolLang as S;
@@ -1508,5 +1732,17 @@ mod tests {
 
         let json_rep = serde_json::to_string_pretty(&egraph).unwrap();
         println!("{}", json_rep);
+
+        #[cfg(feature = "parallel")]
+        {
+            let mut configured = egraph.with_class_cleanup_mode(ClassCleanupMode::ChunkedParallel);
+            configured.enable_rebuild_phase_timing();
+            let serialized = serde_json::to_string_pretty(&configured).unwrap();
+            assert_eq!(serialized, json_rep);
+            let mut restored: EGraph<SymbolLang, ()> = serde_json::from_str(&serialized).unwrap();
+            assert!(restored.class_cleanup.is_none());
+            assert!(restored.rebuild_phase_times().is_none());
+            assert_eq!(restored.rebuild(), 0);
+        }
     }
 }

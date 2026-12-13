@@ -1,0 +1,33 @@
+{
+  "status": "complete",
+  "egg_revision": "d75e3abb2b05f0cf070f2add7487aabc0d774f92",
+  "egg_dirty": true,
+  "rustc": "rustc 1.98.1 (48a229cea 2026-09-01)\nbinary: rustc\ncommit-hash: 48a229ceaefd4985c50990b14116b6d856af0985\ncommit-date: 2026-09-01\nhost: x86_64-unknown-linux-gnu\nrelease: 1.98.1\nLLVM version: 22.1.8",
+  "cargo": "cargo 1.98.1 (797e8a9bc 2026-08-05)",
+  "cpu_affinity": "4,6,8,10",
+  "rayon_workers": 4,
+  "settings": {
+    "cases": [
+      "congruence/32768",
+      "balanced/32768"
+    ],
+    "chunk_sizes": [],
+    "aa": false,
+    "rebuild_cleanup": true,
+    "warmup_rounds": 12,
+    "measured_rounds": 60,
+    "processes": 1
+  },
+  "completed_cases": [
+    {
+      "pass": 1,
+      "pid": 2244949,
+      "case": "congruence/32768"
+    },
+    {
+      "pass": 1,
+      "pid": 2244949,
+      "case": "balanced/32768"
+    }
+  ]
+}
