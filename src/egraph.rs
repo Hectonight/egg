@@ -2217,6 +2217,17 @@ mod tests {
 
         #[cfg(feature = "parallel")]
         {
+            let mut cleanup = egraph
+                .clone()
+                .with_class_cleanup_mode(ClassCleanupMode::ChunkedParallel);
+            cleanup.enable_rebuild_phase_timing();
+            let serialized = serde_json::to_string_pretty(&cleanup).unwrap();
+            assert_eq!(serialized, json_rep);
+            let mut restored: EGraph<SymbolLang, ()> = serde_json::from_str(&serialized).unwrap();
+            assert!(restored.class_cleanup.is_none());
+            assert!(restored.rebuild_phase_times().is_none());
+            assert_eq!(restored.rebuild(), 0);
+
             let mut batched = egraph.with_grouped_rebuild(GroupedCommit::Parallel);
             batched.enable_rebuild_phase_timing();
             let serialized = serde_json::to_string_pretty(&batched).unwrap();

@@ -20,3 +20,14 @@ which are recorded separately as setup. The local sweep is in
 
 Commit `872c1ab` contains the paired harness and commands for the earlier
 batched and grouped commit experiments.
+
+To compare class cleanup modes with serial congruence propagation, use:
+
+```bash
+./run-benchmarks.sh compare --rebuild-cleanup --case congruence/32768 --case balanced/32768
+```
+
+The saved cleanup run is under
+`benchmark-results/1797198319607-rebuild-cleanup-compare-2244937/` in this
+archive. Its manifest records the base revision and a dirty working tree
+because the cleanup implementation was uncommitted when that run was recorded.
