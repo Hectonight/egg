@@ -1,1 +1,3 @@
-1.94
+[toolchain]
+channel = "1.94"
+components = ["rust-analyzer"]

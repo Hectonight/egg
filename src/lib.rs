@@ -119,6 +119,9 @@ impl core::fmt::Display for Id {
 
 pub(crate) use {explain::Explain, unionfind::UnionFind};
 
+#[cfg(feature = "parallel")]
+pub use egraph::{GroupedCommit, RebuildMode, RebuildPhaseTimes};
+
 pub use {
     eclass::EClass,
     egraph::{EGraph, LanguageMapper, SimpleLanguageMapper},
