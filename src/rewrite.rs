@@ -136,7 +136,8 @@ impl<'a, L: Language, N: Analysis<L>> RewriteBorrow<'a, L, N> {
     }
 }
 
-/// Searches the given list of e-classes with a limit.
+/// Searches candidate e-classes in order with a shared substitution limit.
+/// One e-class can use several slots in that limit if it has multiple bindings.
 pub(crate) fn search_eclasses_with_limit<'a, L: Language>(
     eclasses: impl IntoIterator<Item = Id>,
     mut limit: usize,
@@ -222,6 +223,8 @@ where
     /// Return `Some` only when replacing this searcher's whole-graph search
     /// with the pattern's search preserves its results, order, and explanation
     /// data. Searchers that override pattern matching can leave this as `None`.
+    /// The parallel scheduler uses this to decide whether it can search
+    /// subsets of the pattern's candidate e-classes independently.
     fn as_pattern(&self) -> Option<&Pattern<L>> {
         None
     }

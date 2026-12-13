@@ -560,6 +560,7 @@ where
         let mut matches = Vec::new();
         let mut applied = IndexMap::default();
         result = result.and_then(|_| {
+            // The scheduler searches a shared graph and returns one match list per rule.
             matches = self
                 .scheduler
                 .search_rewrites(i, &self.egraph, rules, &self.limits)?;
@@ -706,8 +707,8 @@ where
         rewrite.search(egraph)
     }
 
-    /// A hook allowing you to customize rewrite searching behavior
-    /// across rewrites.
+    /// Search all rewrites for one iteration before the runner applies any of them.
+    /// Return one match list per rewrite in input order, including empty lists.
     ///
     /// Default implementation calls
     /// [`Self::search_rewrite`] for each rewrite,
@@ -715,7 +716,7 @@ where
     ///
     /// Returning an error will stop the runner.
     ///
-    /// You might use this to implement parallel rule application:
+    /// You might use this to implement parallel rule search:
     /// ```
     /// # use egg::*;
     /// pub struct ParallelRewriteScheduler;

@@ -31,16 +31,20 @@ impl ChunkedSearchScheduler {
         }
     }
 
+    /// Return whether one rule has enough candidates to create multiple chunks.
     fn should_split(&self, candidates: usize) -> bool {
         candidates >= self.min_candidates.get() && candidates > self.chunk_size.get()
     }
 
+    /// Return whether the candidate count justifies dispatching at least two jobs.
+    /// Two rules can supply one job each. A single rule must split to supply two.
     fn should_dispatch(&self, total: usize, nonempty_rules: usize, largest: usize) -> bool {
         total >= self.min_candidates.get() && (nonempty_rules >= 2 || self.should_split(largest))
     }
 }
 
 impl Default for ChunkedSearchScheduler {
+    /// Use a minimum of 256 candidates and a maximum of 128 candidates per chunk.
     fn default() -> Self {
         Self::new(
             NonZeroUsize::new(256).unwrap(),
@@ -50,7 +54,9 @@ impl Default for ChunkedSearchScheduler {
 }
 
 enum JobCandidates<I> {
+    // Whole-rule jobs can read directly from the operator index iterator.
     Whole(I),
+    // Chunk jobs point into the shared vector of candidate IDs.
     Chunk(Range<usize>),
 }
 
@@ -61,6 +67,11 @@ where
     N: Analysis<L> + Send + Sync,
     N::Data: Send + Sync,
 {
+    /// Search the current e-graph and return left-hand-side matches in rewrite order.
+    ///
+    /// Use the root operator index to plan whole-rule and chunk jobs. Each job
+    /// delegates exact matching to `Pattern::search_eclasses_with_limit`.
+    /// Propagate runner limit errors so the runner can skip applying the rules.
     fn search_rewrites<'a>(
         &mut self,
         iteration: usize,
@@ -69,13 +80,16 @@ where
         limits: &RunnerLimits,
     ) -> RunnerResult<Vec<Vec<SearchMatches<'a, L>>>> {
         if rayon::current_num_threads() == 1 {
+            // With one worker, skip the overhead of planning a batch.
             return SimpleScheduler.search_rewrites(iteration, egraph, rewrites, limits);
         }
 
         let mut total = 0usize;
         let mut largest = 0;
         let mut nonempty_rules = 0;
+        // Count IDs to reserve space for the rules that will be split.
         let mut split_candidates = 0;
+        // Plan from candidate counts before running any pattern searches.
         let indexed: Vec<_> = rewrites
             .iter()
             .map(|rewrite| {
@@ -99,6 +113,7 @@ where
         let mut matches = Vec::with_capacity(rewrites.len());
         let mut jobs = Vec::new();
         let mut chunk_ids = Vec::with_capacity(split_candidates);
+        // Keep one match slot per rewrite. Queued jobs fill their slots after Rayon joins.
         for (rule_index, (rewrite, plan)) in rewrites.iter().zip(indexed).enumerate() {
             let rule_matches = match plan {
                 Some((pattern, Some(ids))) if parallel && self.should_split(ids.len()) => {
@@ -122,7 +137,9 @@ where
                 Some((pattern, Some(ids))) => {
                     pattern.search_eclasses_with_limit(egraph, ids, usize::MAX)
                 }
+                // A concrete root with no index entry has no candidates.
                 Some((_, None)) => Vec::new(),
+                // Variable roots and custom searchers use their own search path.
                 None => rewrite.search(egraph),
             };
 
@@ -134,10 +151,11 @@ where
             return Ok(matches);
         }
 
-        // Indexed collection preserves rule and chunk order.
+        // Collection preserves the job list's order even when jobs finish out of order.
         let results = jobs
             .into_par_iter()
             .map(|(rule_index, pattern, candidates)| {
+                // Check runner limits at job boundaries. The matcher runs to completion.
                 limits.check_limits(iteration, egraph)?;
                 let found = match candidates {
                     JobCandidates::Whole(ids) => {
@@ -157,6 +175,7 @@ where
         for (rule_index, found) in results {
             let rule_matches = &mut matches[rule_index];
             if rule_matches.is_empty() {
+                // Reuse the first nonempty job's vector when the rule slot is empty.
                 *rule_matches = found;
             } else {
                 rule_matches.extend(found);
@@ -238,6 +257,7 @@ mod tests {
             graph.add_expr(&format!("(f x{index})").parse().unwrap());
             graph.add_expr(&format!("(g x{index})").parse().unwrap());
         }
+        // Put two matching f nodes in one e-class to exercise multiple substitutions.
         let first = graph.add_expr(&"(f x0)".parse().unwrap());
         let other = graph.add_expr(&"(f other)".parse().unwrap());
         graph.union(first, other);
@@ -271,6 +291,7 @@ mod tests {
         assert_eq!(expected[4].len(), graph.number_of_classes());
         assert!(expected[5].is_empty());
 
+        // Wide chunks keep these rules whole while still allowing a parallel batch.
         let whole_rules =
             ChunkedSearchScheduler::new(256.try_into().unwrap(), 512.try_into().unwrap());
         for (threads, mut scheduler) in [

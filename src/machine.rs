@@ -293,6 +293,7 @@ impl<L: Language> Program<L> {
         compiler.extract()
     }
 
+    /// Run the compiled program from one e-class with fresh scratch buffers.
     pub fn run_with_limit<A>(&self, egraph: &EGraph<L, A>, eclass: Id, limit: usize) -> Vec<Subst>
     where
         A: Analysis<L>,
@@ -300,6 +301,12 @@ impl<L: Language> Program<L> {
         self.run_with_machine(egraph, eclass, limit, &mut Machine::default())
     }
 
+    /// Run the compiled program from one e-class and return up to `limit` substitutions.
+    /// The caller can reuse the scratch buffers across searches.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the e-graph is dirty and needs to be rebuilt.
     pub(crate) fn run_with_machine<A>(
         &self,
         egraph: &EGraph<L, A>,

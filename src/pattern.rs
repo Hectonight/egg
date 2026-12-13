@@ -293,6 +293,7 @@ pub struct SearchMatches<'a, L: Language> {
 }
 
 impl<L: Language> Pattern<L> {
+    /// Return the root operator's discriminant, or `None` for a variable root.
     pub(crate) fn root_operator(&self) -> Option<L::Discriminant> {
         match self.ast.last().unwrap() {
             ENodeOrVar::ENode(node) => Some(node.discriminant()),
@@ -300,6 +301,10 @@ impl<L: Language> Pattern<L> {
         }
     }
 
+    /// Match the full pattern against the supplied e-classes in order.
+    ///
+    /// Reuse one matcher across candidates and return at most `limit`
+    /// substitutions in total, grouped by e-class.
     pub(crate) fn search_eclasses_with_limit<A: Analysis<L>>(
         &self,
         egraph: &EGraph<L, A>,
@@ -312,6 +317,8 @@ impl<L: Language> Pattern<L> {
         })
     }
 
+    /// Run the compiled pattern from one e-class using the caller's matcher.
+    /// Return `None` if no substitution is found. Keep the pattern AST for proofs.
     fn search_eclass_with_machine<A: Analysis<L>>(
         &self,
         egraph: &EGraph<L, A>,
@@ -343,6 +350,7 @@ impl<L: Language, A: Analysis<L>> Searcher<L, A> for Pattern<L> {
         Some(self)
     }
 
+    /// Search the operator index for a concrete root or every e-class for a variable root.
     fn search_with_limit(&self, egraph: &EGraph<L, A>, limit: usize) -> Vec<SearchMatches<'_, L>> {
         match self.root_operator() {
             Some(op) => match egraph.classes_for_op(&op) {
@@ -353,6 +361,7 @@ impl<L: Language, A: Analysis<L>> Searcher<L, A> for Pattern<L> {
         }
     }
 
+    /// Search one e-class with a fresh matcher and the given substitution limit.
     fn search_eclass_with_limit(
         &self,
         egraph: &EGraph<L, A>,
@@ -537,6 +546,7 @@ mod tests {
         egraph.rebuild();
 
         let pattern: Pattern<S> = "(f (g ?x) (h ?x))".parse().unwrap();
+        // A miss between two different bindings exercises the reused scratch buffers.
         let candidates = [first, miss, second];
         let expected: Vec<_> = candidates
             .iter()

@@ -137,6 +137,7 @@ impl<L: Language, N: Analysis<L>> EGraph<L, N> {
     }
 
     /// Returns an iterator over the eclasses that contain a given op.
+    /// Its `len()` gives the candidate count without visiting the IDs.
     pub fn classes_for_op(
         &self,
         op: &L::Discriminant,

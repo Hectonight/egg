@@ -54,6 +54,7 @@ std = [
 ]
 # Use Quanta's calibrated clock instead of std::time::Instant.
 quanta = ["std", "dep:quanta"]
+# Enable the opt-in Rayon scheduler with Runner::with_scheduler.
 parallel = ["std", "dep:rayon"]
 # forces the use of indexmaps over hashmaps
 deterministic = []
