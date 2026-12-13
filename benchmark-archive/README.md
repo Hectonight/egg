@@ -1,20 +1,22 @@
-# Locking union-find rebuild benchmark archive
+# Direct rebuild benchmark archive
 
 This directory records the changed launcher and benchmark source files from the
 project directory that contains this egg checkout. The other harness files come
 from revision `87ec4c9` of the `egg-parallel-benchmarks` repository.
 
-To reproduce the experiment in a clean project directory, use this egg branch
-for the sibling `egg/` checkout and overlay the four files in this directory at
-the project root, retaining their relative paths. The two benchmark commands
-are:
+To reproduce the current experiment in a clean project directory, use this egg
+revision for the sibling `egg/` checkout and overlay the launcher and
+`egg-benchmarks/` files from this directory at the project root, retaining their
+relative paths. From the project root, run:
 
 ```bash
-./run-benchmarks.sh compare --rebuild --grouped-commit
-./run-benchmarks.sh compare --aa --rebuild-phases --case congruence/32768 --case balanced/32768
+./run-benchmarks.sh compare --direct-rebuild --case congruence/32768
 ```
 
-The original project directory retains the existing benchmark results under
-`benchmark-results/`. The grouped commit run is
-`1797195051924-rebuild-compare-2206560`, and the phase timing run is
-`1797197464171-scheduler-compare-2231921`.
+Omit the case flag to run the 18-case sweep. The timed comparisons exclude
+graph cloning and initial conversion into persistent direct rebuild storage,
+which are recorded separately as setup. The local sweep is in
+`benchmark-results/1797203026355-direct-rebuild-compare-2308198`.
+
+Commit `872c1ab` contains the paired harness and commands for the earlier
+batched and grouped commit experiments.

@@ -15,7 +15,6 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     cat <<'EOF'
 Usage: ./run-benchmarks.sh [--cpus LIST] [Cargo bench options] [-- Criterion options]
        ./run-benchmarks.sh [--cpus LIST] compare [options]
-       ./run-benchmarks.sh [--cpus LIST] rebuild-compare [options]
        ./run-benchmarks.sh [--cpus LIST] profile [options]
 
   --cpus LIST          Linux CPU list, such as 0,2,4,6 or 0-3. Use none for OS placement.
@@ -46,11 +45,6 @@ if [[ $benchmark_cpus != none ]]; then
     printf 'Benchmark CPUs: %s | Rayon workers: %s\n' "${active_affinity##*: }" "$RAYON_NUM_THREADS" >&2
 else
     printf 'Benchmark CPUs: OS placement | Rayon workers: %s\n' "$RAYON_NUM_THREADS" >&2
-fi
-
-if [[ ${1:-} == rebuild-compare ]]; then
-    shift
-    set -- compare --rebuild "$@"
 fi
 
 case ${1:-} in

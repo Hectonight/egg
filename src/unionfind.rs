@@ -9,48 +9,196 @@ use std::sync::Mutex;
 #[derive(Debug, Clone, Default)]
 #[cfg_attr(feature = "serde-1", derive(serde::Serialize, serde::Deserialize))]
 pub struct UnionFind {
-    parents: Vec<Id>,
+    parents: Parents,
+}
+
+#[derive(Debug)]
+enum Parents {
+    Serial(Vec<Id>),
+    #[cfg(feature = "parallel")]
+    Atomic(Vec<AtomicU32>),
+}
+
+impl Default for Parents {
+    fn default() -> Self {
+        Self::Serial(Vec::new())
+    }
+}
+
+impl Clone for Parents {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Serial(ids) => Self::Serial(ids.clone()),
+            #[cfg(feature = "parallel")]
+            Self::Atomic(ids) => Self::Atomic(
+                ids.iter()
+                    .map(|id| AtomicU32::new(id.load(Ordering::Relaxed)))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "serde-1")]
+impl serde::Serialize for Parents {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Serial(ids) => ids.serialize(serializer),
+            #[cfg(feature = "parallel")]
+            Self::Atomic(ids) => {
+                serializer.collect_seq(ids.iter().map(|id| Id(id.load(Ordering::Relaxed))))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde-1")]
+impl<'de> serde::Deserialize<'de> for Parents {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::Serial)
+    }
 }
 
 impl UnionFind {
     pub fn make_set(&mut self) -> Id {
-        let id = Id::from(self.parents.len());
-        self.parents.push(id);
+        let id = Id::from(self.size());
+        match &mut self.parents {
+            Parents::Serial(ids) => ids.push(id),
+            #[cfg(feature = "parallel")]
+            Parents::Atomic(ids) => ids.push(AtomicU32::new(id.0)),
+        }
         id
     }
 
     pub fn size(&self) -> usize {
-        self.parents.len()
+        match &self.parents {
+            Parents::Serial(ids) => ids.len(),
+            #[cfg(feature = "parallel")]
+            Parents::Atomic(ids) => ids.len(),
+        }
     }
 
+    #[cfg(test)]
     fn parent(&self, query: Id) -> Id {
-        self.parents[usize::from(query)]
-    }
-
-    fn parent_mut(&mut self, query: Id) -> &mut Id {
-        &mut self.parents[usize::from(query)]
-    }
-
-    pub fn find(&self, mut current: Id) -> Id {
-        while current != self.parent(current) {
-            current = self.parent(current)
+        match &self.parents {
+            Parents::Serial(ids) => ids[usize::from(query)],
+            #[cfg(feature = "parallel")]
+            Parents::Atomic(ids) => Id(ids[usize::from(query)].load(Ordering::Relaxed)),
         }
-        current
     }
 
-    pub fn find_mut(&mut self, mut current: Id) -> Id {
-        while current != self.parent(current) {
-            let grandparent = self.parent(self.parent(current));
-            *self.parent_mut(current) = grandparent;
-            current = grandparent;
+    fn replace_parent(&mut self, query: Id, parent: Id) -> Id {
+        match &mut self.parents {
+            Parents::Serial(ids) => core::mem::replace(&mut ids[usize::from(query)], parent),
+            #[cfg(feature = "parallel")]
+            Parents::Atomic(ids) => Id(core::mem::replace(
+                ids[usize::from(query)].get_mut(),
+                parent.0,
+            )),
         }
-        current
+    }
+
+    pub fn find(&self, current: Id) -> Id {
+        match &self.parents {
+            Parents::Serial(ids) => find_root(current, &|id| ids[usize::from(id)]),
+            #[cfg(feature = "parallel")]
+            Parents::Atomic(ids) => find_root(current, &|id| {
+                Id(ids[usize::from(id)].load(Ordering::Relaxed))
+            }),
+        }
+    }
+
+    pub fn find_mut(&mut self, current: Id) -> Id {
+        match &mut self.parents {
+            Parents::Serial(ids) => halve_path(current, ids, |id| id, |id| id),
+            #[cfg(feature = "parallel")]
+            Parents::Atomic(ids) => halve_path(current, ids, AtomicU32::get_mut, Id),
+        }
     }
 
     /// Given two leader ids, unions the two eclasses making root1 the leader.
     pub fn union(&mut self, root1: Id, root2: Id) -> Id {
-        *self.parent_mut(root2) = root1;
+        self.replace_parent(root2, root1);
         root1
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn enable_atomic(&mut self) {
+        if let Parents::Serial(ids) = &mut self.parents {
+            self.parents = Parents::Atomic(
+                core::mem::take(ids)
+                    .into_iter()
+                    .map(|id| AtomicU32::new(id.0))
+                    .collect(),
+            );
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn into_serial(self) -> Self {
+        match self.parents {
+            Parents::Serial(_) => self,
+            Parents::Atomic(ids) => Self {
+                parents: Parents::Serial(ids.into_iter().map(|id| Id(id.into_inner())).collect()),
+            },
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn atomic_parents(&mut self) -> AtomicParents<'_> {
+        let Parents::Atomic(ids) = &mut self.parents else {
+            unreachable!("direct rebuild requires atomic parents")
+        };
+        AtomicParents(ids)
+    }
+}
+
+fn halve_path<T, P: Copy>(
+    mut current: Id,
+    parents: &mut [T],
+    value: impl Fn(&mut T) -> &mut P,
+    to_id: impl Fn(P) -> Id,
+) -> Id {
+    loop {
+        let parent = to_id(*value(&mut parents[usize::from(current)]));
+        if parent == current {
+            return current;
+        }
+        let grandparent = *value(&mut parents[usize::from(parent)]);
+        *value(&mut parents[usize::from(current)]) = grandparent;
+        current = to_id(grandparent);
+    }
+}
+
+/// A parallel view can only be acquired through exclusive access to the union-find.
+#[cfg(feature = "parallel")]
+pub(crate) struct AtomicParents<'a>(&'a mut [AtomicU32]);
+
+#[cfg(feature = "parallel")]
+impl AtomicParents<'_> {
+    pub(crate) fn find(&self, id: Id) -> Id {
+        find_root(id, &|id| self.parent(id))
+    }
+
+    pub(crate) fn merge_with<T, G: core::ops::DerefMut<Target = T>, R>(
+        &self,
+        left: Id,
+        right: Id,
+        lock: impl Fn(Id) -> G,
+        combine: impl FnMut(&mut T, &mut T) -> (bool, R),
+    ) -> (Id, Option<R>) {
+        merge_locked(
+            left,
+            right,
+            &|id| self.parent(id),
+            &|id, parent| self.0[usize::from(id)].store(parent.0, Ordering::SeqCst),
+            &lock,
+            combine,
+        )
+    }
+
+    fn parent(&self, id: Id) -> Id {
+        Id(self.0[usize::from(id)].load(Ordering::SeqCst))
     }
 }
 
@@ -65,7 +213,7 @@ impl UnionFindBackend {
     pub(crate) fn new_serial(num_ids: usize) -> Self {
         check_id_count(num_ids);
         Self::Serial(UnionFind {
-            parents: (0..num_ids).map(Id::from).collect(),
+            parents: Parents::Serial((0..num_ids).map(Id::from).collect()),
         })
     }
 
@@ -114,8 +262,7 @@ impl UnionFindBackend {
                 }
                 for mut current in [left, right] {
                     while current != winner {
-                        let parent = uf.parent_mut(current);
-                        current = core::mem::replace(parent, winner);
+                        current = uf.replace_parent(current, winner);
                     }
                 }
                 winner
@@ -134,15 +281,15 @@ fn check_id_count(num_ids: usize) {
 }
 
 #[cfg(feature = "parallel")]
-struct LockingNode {
+struct LockingNode<T> {
     parent: AtomicU32,
-    root_lock: Mutex<()>,
+    root_lock: Mutex<T>,
 }
 
 /// A fixed-size union-find that locks roots during merges.
 #[cfg(feature = "parallel")]
-pub(crate) struct LockingUnionFind {
-    nodes: Vec<LockingNode>,
+pub(crate) struct LockingUnionFind<T = ()> {
+    nodes: Vec<LockingNode<T>>,
 }
 
 #[cfg(feature = "parallel")]
@@ -159,6 +306,14 @@ impl LockingUnionFind {
         }
     }
 
+    /// Merges into the current root of `left` and compresses both input paths.
+    pub(crate) fn merge_into_left(&self, left: Id, right: Id) -> Id {
+        self.merge_with(left, right, |_, _| (true, ())).0
+    }
+}
+
+#[cfg(feature = "parallel")]
+impl<T> LockingUnionFind<T> {
     pub(crate) fn size(&self) -> usize {
         self.nodes.len()
     }
@@ -174,73 +329,106 @@ impl LockingUnionFind {
     }
 
     /// Returns a root observed during the traversal. A concurrent merge can retire it.
-    pub(crate) fn find(&self, mut current: Id) -> Id {
-        loop {
-            let parent = self.parent(current);
-            if parent == current {
-                return current;
-            }
-            current = parent;
-        }
+    pub(crate) fn find(&self, id: Id) -> Id {
+        find_root(id, &|id| self.parent(id))
     }
 
-    /// Merges into the current root of `left` and compresses both input paths.
-    pub(crate) fn merge_into_left(&self, left: Id, right: Id) -> Id {
-        let mut cursors = (left, right);
-        loop {
-            let left_root = self.find(cursors.0);
-            let right_root = self.find(cursors.1);
-            match self.try_merge_roots(left, right, left_root, right_root) {
-                Ok(winner) => return winner,
-                Err(next_cursors) => cursors = next_cursors,
-            }
-        }
-    }
-
-    fn try_merge_roots(
+    fn merge_with<R>(
         &self,
         left: Id,
         right: Id,
-        left_root: Id,
-        right_root: Id,
-    ) -> Result<Id, (Id, Id)> {
-        let first = left_root.min(right_root);
-        let second = left_root.max(right_root);
-        let _first = self.nodes[usize::from(first)]
-            .root_lock
-            .lock()
-            .expect("union-find root mutex poisoned");
-        let _second = (first != second).then(|| {
-            self.nodes[usize::from(second)]
-                .root_lock
-                .lock()
-                .expect("union-find root mutex poisoned")
-        });
+        combine: impl FnMut(&mut T, &mut T) -> (bool, R),
+    ) -> (Id, Option<R>) {
+        merge_locked(
+            left,
+            right,
+            &|id| self.parent(id),
+            &|id, parent| self.set_parent(id, parent),
+            &|id| {
+                self.nodes[usize::from(id)]
+                    .root_lock
+                    .lock()
+                    .expect("union-find root mutex poisoned")
+            },
+            combine,
+        )
+    }
+}
 
-        let left_parent = self.parent(left_root);
-        let right_parent = self.parent(right_root);
-        if left_parent != left_root || right_parent != right_root {
-            return Err((left_parent, right_parent));
+fn find_root(mut id: Id, parent: &impl Fn(Id) -> Id) -> Id {
+    loop {
+        let next = parent(id);
+        if id == next {
+            return id;
         }
+        id = next;
+    }
+}
 
-        if left_root != right_root {
-            self.set_parent(right_root, left_root);
+#[cfg(feature = "parallel")]
+fn merge_locked<T, G: core::ops::DerefMut<Target = T>, R>(
+    left: Id,
+    right: Id,
+    parent: &impl Fn(Id) -> Id,
+    link: &impl Fn(Id, Id),
+    lock: &impl Fn(Id) -> G,
+    mut combine: impl FnMut(&mut T, &mut T) -> (bool, R),
+) -> (Id, Option<R>) {
+    let mut cursors = (left, right);
+    loop {
+        let roots = (find_root(cursors.0, parent), find_root(cursors.1, parent));
+        match try_merge_locked((left, right), roots, parent, link, lock, &mut combine) {
+            Ok(result) => return result,
+            Err(next) => cursors = next,
         }
-        // The winner's lock keeps it a root and excludes other compression in this set.
-        self.compress_path(left, left_root);
-        self.compress_path(right, left_root);
-        Ok(left_root)
+    }
+}
+
+#[cfg(feature = "parallel")]
+fn try_merge_locked<T, G: core::ops::DerefMut<Target = T>, R>(
+    (left, right): (Id, Id),
+    (left_root, right_root): (Id, Id),
+    parent: &impl Fn(Id) -> Id,
+    link: &impl Fn(Id, Id),
+    lock: &impl Fn(Id) -> G,
+    combine: &mut impl FnMut(&mut T, &mut T) -> (bool, R),
+) -> Result<(Id, Option<R>), (Id, Id)> {
+    let first = left_root.min(right_root);
+    let second = left_root.max(right_root);
+    let mut first_payload = lock(first);
+    let mut second_payload = (first != second).then(|| lock(second));
+    let parents = (parent(left_root), parent(right_root));
+    if parents != (left_root, right_root) {
+        return Err(parents);
     }
 
-    fn compress_path(&self, mut current: Id, root: Id) {
-        while current != root {
-            let parent = self.parent(current);
-            if parent != root {
-                self.set_parent(current, root);
+    let (winner, result) = if let Some(second_payload) = second_payload.as_deref_mut() {
+        let (keep_left, result) = if first == left_root {
+            combine(&mut first_payload, second_payload)
+        } else {
+            combine(second_payload, &mut first_payload)
+        };
+        let (winner, loser) = if keep_left {
+            (left_root, right_root)
+        } else {
+            (right_root, left_root)
+        };
+        link(loser, winner);
+        (winner, Some(result))
+    } else {
+        (left_root, None)
+    };
+    // The winner's lock keeps it a root and excludes other compression in this set.
+    for mut id in [left, right] {
+        while id != winner {
+            let next = parent(id);
+            if next != winner {
+                link(id, winner);
             }
-            current = parent;
+            id = next;
         }
     }
+    Ok((winner, result))
 }
 
 #[cfg(test)]
@@ -262,7 +450,10 @@ mod tests {
         }
 
         // test the initial condition of everyone in their own set
-        assert_eq!(uf.parents, ids(0..n));
+        assert_eq!(
+            (0..n).map(|i| uf.parent(Id::from(i))).collect::<Vec<_>>(),
+            ids(0..n)
+        );
 
         // build up one set
         uf.union(id(0), id(1));
@@ -281,7 +472,10 @@ mod tests {
 
         // indexes:         0, 1, 2, 3, 4, 5, 6, 7, 8, 9
         let expected = vec![0, 0, 0, 0, 4, 5, 6, 6, 6, 6];
-        assert_eq!(uf.parents, ids(expected));
+        assert_eq!(
+            (0..n).map(|i| uf.parent(Id::from(i))).collect::<Vec<_>>(),
+            ids(expected)
+        );
     }
 
     #[cfg(feature = "parallel")]
@@ -346,7 +540,14 @@ mod tests {
         uf.merge_into_left(id(3), id(0));
 
         assert_eq!(
-            uf.try_merge_roots(id(1), id(2), left_root, right_root),
+            try_merge_locked(
+                (id(1), id(2)),
+                (left_root, right_root),
+                &|id| uf.parent(id),
+                &|id, parent| uf.set_parent(id, parent),
+                &|id| uf.nodes[usize::from(id)].root_lock.lock().unwrap(),
+                &mut |_, _| (true, ())
+            ),
             Err((id(3), id(2)))
         );
         assert_eq!(uf.parent(id(2)), id(2));

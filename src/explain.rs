@@ -1,10 +1,10 @@
 #![allow(clippy::only_used_in_recursion)]
-use crate::Symbol;
 use crate::no_std_prelude::*;
 use crate::{
     Analysis, EClass, ENodeOrVar, FromOp, HashMap, HashSet, Id, Language, PatternAst, RecExpr,
     Rewrite, UnionFind, Var, util::pretty_print,
 };
+use crate::{Symbol, egraph::Classes};
 use core::cmp::Ordering;
 use core::fmt::{self, Debug, Display, Formatter};
 use core::ops::{Deref, DerefMut};
@@ -1103,7 +1103,7 @@ impl<'x, L: Language> ExplainNodes<'x, L> {
         left: Id,
         right: Id,
         unionfind: &mut UnionFind,
-        classes: &HashMap<Id, EClass<L, N::Data>>,
+        classes: &Classes<EClass<L, N::Data>>,
     ) -> Explanation<L> {
         if self.optimize_explanation_lengths {
             self.calculate_shortest_explanations::<N>(left, right, classes, unionfind);
@@ -1476,7 +1476,7 @@ impl<'x, L: Language> ExplainNodes<'x, L> {
 
     fn find_congruence_neighbors<N: Analysis<L>>(
         &self,
-        classes: &HashMap<Id, EClass<L, N::Data>>,
+        classes: &Classes<EClass<L, N::Data>>,
         congruence_neighbors: &mut [Vec<Id>],
         unionfind: &UnionFind,
     ) {
@@ -1492,7 +1492,7 @@ impl<'x, L: Language> ExplainNodes<'x, L> {
             }
         }
 
-        'outer: for eclass in classes.keys() {
+        'outer: for (eclass, _) in classes.iter() {
             let enodes = self.find_all_enodes(*eclass);
             // find all congruence nodes
             let mut cannon_enodes: HashMap<L, Vec<Id>> = Default::default();
@@ -1522,7 +1522,7 @@ impl<'x, L: Language> ExplainNodes<'x, L> {
 
     pub fn get_num_congr<N: Analysis<L>>(
         &self,
-        classes: &HashMap<Id, EClass<L, N::Data>>,
+        classes: &Classes<EClass<L, N::Data>>,
         unionfind: &UnionFind,
     ) -> usize {
         let mut congruence_neighbors = vec![vec![]; self.explainfind.len()];
@@ -1739,7 +1739,7 @@ impl<'x, L: Language> ExplainNodes<'x, L> {
 
     fn calculate_common_ancestor<N: Analysis<L>>(
         &self,
-        classes: &HashMap<Id, EClass<L, N::Data>>,
+        classes: &Classes<EClass<L, N::Data>>,
         congruence_neighbors: &[Vec<Id>],
     ) -> HashMap<(Id, Id), Id> {
         let mut common_ancestor_queries = HashMap::default();
@@ -1809,7 +1809,7 @@ impl<'x, L: Language> ExplainNodes<'x, L> {
         &mut self,
         start: Id,
         end: Id,
-        classes: &HashMap<Id, EClass<L, N::Data>>,
+        classes: &Classes<EClass<L, N::Data>>,
         unionfind: &UnionFind,
     ) {
         let mut congruence_neighbors = vec![vec![]; self.explainfind.len()];

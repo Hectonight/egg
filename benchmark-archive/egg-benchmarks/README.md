@@ -25,34 +25,25 @@ The output directory under `benchmark-results/` holds `manifest.json`, one `tria
 
 The summary shows paired search and full-run time saved against serial and by-rule, with medians and middle-half ranges. Positive values mean less time. It reports each process separately and flags comparisons whose direction varies. With one process, the direction column reports `single_process`. Use the effect size, spread, and A/A control to judge close results.
 
-## Paired rebuild comparison
+## Paired rebuild cleanup comparison
 
-Run `./run-benchmarks.sh compare --rebuild` from `final_project` to compare the original, batched serial, and batched parallel rebuild modes on the same 18 cases. This uses the same paired runner, output directory layout, and timing defaults as the scheduler comparison. Rewrite search stays serial. The launcher defaults to four Rayon workers. Set `RAYON_NUM_THREADS=1` for a separate single-worker run.
-
-```bash
-./run-benchmarks.sh compare --rebuild --list
-./run-benchmarks.sh compare --rebuild --smoke
-./run-benchmarks.sh compare --rebuild --processes 3
-./run-benchmarks.sh compare --rebuild --case congruence/8192 --case mixed_depth/32768
-```
-
-The output still contains `manifest.json`, `trials-N.csv`, and `summary.csv`. The `scheduler` column holds the rebuild variant label. Rebuild trials add `batch_merge_ns`, and their summary adds paired rebuild and batch merge time savings. Batch merge savings require a nonzero batch time in both trials. `rebuild-compare` is an alias for `compare --rebuild`.
-
-Add `--grouped-commit` to include two more rebuild variants in the same paired run:
+From `final_project`, start with the two workloads used to measure rebuild phases.
 
 ```bash
-./run-benchmarks.sh compare --rebuild --grouped-commit
+./run-benchmarks.sh compare --rebuild-cleanup --case balanced/32768 --case congruence/32768
 ```
 
-Both grouped variants use the locking union-find to discover groups. `grouped_serial` and `grouped_parallel` then combine the e-class records sequentially or with Rayon, respectively. Their trials include `batch_commit_ns` for the full commit and `class_merge_ns` for the elapsed time combining owned class records. The summary compares both grouped variants with the original and the earlier batched parallel rebuild. It also compares the two grouped variants directly.
+Omit the case flags for all 18 cases. This compares the original cleanup, serial chunks, and parallel chunks using the same serial rewrite scheduler. It retains the usual affinity, worker settings, paired rounds, and output files. The trial CSV adds `process_unions_ns` and `rebuild_classes_ns` for rebuilds inside runner iterations. The summary reports paired savings for class cleanup, whole rebuild, and the full run.
 
-### Time the original rebuild phases
+## Paired direct rebuild comparison
 
 ```bash
-./run-benchmarks.sh compare --aa --rebuild-phases --case congruence/32768 --case balanced/32768
+./run-benchmarks.sh compare --direct-rebuild --case congruence/32768 --case balanced/32768
 ```
 
-The A/A mode runs two copies of the original serial configuration. With `--rebuild-phases`, the trial CSV adds `process_unions_ns` for congruence and analysis propagation and `rebuild_classes_ns` for class cleanup and the operator index. These cover rebuilds inside runner iterations, excluding the initial rebuild. The summary adds the median percentage of those two phases spent in class cleanup for each side of a pair. The same flag also works with the rebuild comparisons.
+This compares original rebuild, direct rebuild with one worker, and direct rebuild with the Rayon pool (four workers by default). All three use serial search, serial rewrite application, and original class cleanup. Results go under `benchmark-results/` with the usual manifest and paired CSVs. The summary adds the median paired savings for congruence propagation and reports whole-rebuild and full-run savings.
+
+The final console table and trial CSV time the worklist inside runner iterations. The conversion columns are retained for comparison with earlier runs. They are zero with persistent storage. Direct rebuild selects lockable class records, atomic parent links, and a sharded memo during runner setup and reuses them across rewrites and rebuilds. Merged-away slots stay empty so workers can hold references to the class map while processing other entries.
 
 ## Profile a scheduler
 

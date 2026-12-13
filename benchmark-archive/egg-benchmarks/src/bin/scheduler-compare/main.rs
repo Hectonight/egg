@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use egg::{GroupedCommit, RebuildMode, StopReason};
+use egg::{ClassCleanupMode, StopReason};
 use egg_benchmarks::{
     DEFAULT_CHUNK_SIZE, Scheduler, make_runner,
     workloads::{COMPARISON_SIZES, EggRunner, WORKLOADS, Workload},
@@ -58,15 +58,12 @@ struct CompareArgs {
     /// Compare two identical serial configurations.
     #[arg(long)]
     aa: bool,
-    /// Compare rebuild modes while keeping the rewrite scheduler serial.
+    /// Compare class cleanup modes using the serial rewrite scheduler.
     #[arg(long, conflicts_with_all = ["aa", "chunk_size", "sweep_chunks"])]
-    rebuild: bool,
-    /// Include serial and parallel grouped e-class commits in the rebuild comparison.
-    #[arg(long, requires = "rebuild")]
-    grouped_commit: bool,
-    /// Record how iteration rebuild time is split between unions and class cleanup.
-    #[arg(long)]
-    rebuild_phases: bool,
+    rebuild_cleanup: bool,
+    /// Compare original and direct locked rebuild using the serial rewrite scheduler.
+    #[arg(long, conflicts_with_all = ["rebuild_cleanup", "aa", "chunk_size", "sweep_chunks"])]
+    direct_rebuild: bool,
     /// Number of fresh processes to run.
     #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=3), conflicts_with = "smoke")]
     processes: u8,
@@ -108,11 +105,9 @@ struct Settings {
     chunk_sizes: Vec<NonZeroUsize>,
     aa: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    rebuild: bool,
+    rebuild_cleanup: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    grouped_commit: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    rebuild_phases: bool,
+    direct_rebuild: bool,
     warmup_rounds: usize,
     measured_rounds: usize,
     processes: usize,
@@ -156,23 +151,29 @@ struct Trial {
     drop_ns: u64,
     stop_reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    batch_merge_ns: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    batch_commit_ns: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    class_merge_ns: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     process_unions_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rebuild_classes_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    propagation_prepare_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    propagation_worklist_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    propagation_restore_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 struct Variant {
     label: String,
     scheduler: Scheduler,
-    rebuild: Option<RebuildMode>,
-    grouped_commit: Option<GroupedCommit>,
+    rebuild: Option<RebuildVariant>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RebuildVariant {
+    Original,
+    Cleanup(ClassCleanupMode),
+    Direct(NonZeroUsize),
 }
 
 impl Variant {
@@ -181,11 +182,10 @@ impl Variant {
             label: label.into(),
             scheduler,
             rebuild: None,
-            grouped_commit: None,
         }
     }
 
-    fn for_rebuild(label: &str, mode: RebuildMode) -> Self {
+    fn for_rebuild(label: &str, mode: RebuildVariant) -> Self {
         Self {
             rebuild: Some(mode),
             ..Self::new(label, Scheduler::Serial)
@@ -194,11 +194,13 @@ impl Variant {
 
     fn runner(&self, workload: &Workload) -> EggRunner {
         let mut runner = make_runner(workload, self.scheduler);
-        if let Some(commit) = self.grouped_commit {
-            runner.egraph = runner.egraph.with_grouped_rebuild(commit);
-        } else if let Some(mode) = self.rebuild {
-            runner.egraph = runner.egraph.with_rebuild_mode(mode);
-        }
+        runner.egraph = match self.rebuild {
+            Some(RebuildVariant::Cleanup(mode)) => runner.egraph.with_class_cleanup_mode(mode),
+            Some(RebuildVariant::Direct(workers)) => {
+                runner.egraph.with_direct_rebuild_worker_limit(workers)
+            }
+            _ => runner.egraph,
+        };
         runner
     }
 
@@ -218,26 +220,33 @@ impl Variant {
 }
 
 impl Settings {
+    fn compare_rebuild(&self) -> bool {
+        self.rebuild_cleanup || self.direct_rebuild
+    }
+
     fn variants(&self) -> Vec<Variant> {
-        if self.rebuild {
-            let mut variants = vec![
-                Variant::for_rebuild("original", RebuildMode::Original),
-                Variant::for_rebuild("batched_serial", RebuildMode::BatchedSerial),
-                Variant::for_rebuild("batched_parallel", RebuildMode::BatchedParallel),
+        if self.direct_rebuild {
+            return vec![
+                Variant::for_rebuild("original", RebuildVariant::Original),
+                Variant::for_rebuild(
+                    "direct_one_worker",
+                    RebuildVariant::Direct(NonZeroUsize::MIN),
+                ),
+                Variant::for_rebuild("direct_parallel", RebuildVariant::Direct(NonZeroUsize::MAX)),
             ];
-            if self.grouped_commit {
-                variants.extend([
-                    Variant {
-                        grouped_commit: Some(GroupedCommit::Serial),
-                        ..Variant::for_rebuild("grouped_serial", RebuildMode::BatchedParallel)
-                    },
-                    Variant {
-                        grouped_commit: Some(GroupedCommit::Parallel),
-                        ..Variant::for_rebuild("grouped_parallel", RebuildMode::BatchedParallel)
-                    },
-                ]);
-            }
-            return variants;
+        }
+        if self.rebuild_cleanup {
+            return vec![
+                Variant::for_rebuild("original", RebuildVariant::Original),
+                Variant::for_rebuild(
+                    "chunked_serial",
+                    RebuildVariant::Cleanup(ClassCleanupMode::ChunkedSerial),
+                ),
+                Variant::for_rebuild(
+                    "chunked_parallel",
+                    RebuildVariant::Cleanup(ClassCleanupMode::ChunkedParallel),
+                ),
+            ];
         }
         if self.aa {
             return vec![
@@ -379,7 +388,8 @@ fn compare(args: CompareArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let chunk_sizes = if args.aa || args.rebuild {
+    let rebuild_comparison = args.rebuild_cleanup || args.direct_rebuild;
+    let chunk_sizes = if args.aa || rebuild_comparison {
         Vec::new()
     } else if args.sweep_chunks {
         SWEEP
@@ -389,21 +399,23 @@ fn compare(args: CompareArgs) -> Result<()> {
     } else {
         vec![chunk_size(args.chunk_size)?]
     };
-    let mut settings = Settings {
+    let cycle = if args.aa {
+        2
+    } else if rebuild_comparison {
+        6
+    } else {
+        2 * (2 + chunk_sizes.len())
+    };
+    let settings = Settings {
         cases,
         chunk_sizes,
         aa: args.aa,
-        rebuild: args.rebuild,
-        grouped_commit: args.grouped_commit,
-        rebuild_phases: args.rebuild_phases,
+        rebuild_cleanup: args.rebuild_cleanup,
+        direct_rebuild: args.direct_rebuild,
         warmup_rounds: if args.smoke { 0 } else { 12 },
-        measured_rounds: 60,
+        measured_rounds: if args.smoke { cycle } else { 60 },
         processes: args.processes.into(),
     };
-    if args.smoke {
-        let count = settings.variants().len();
-        settings.measured_rounds = if count == 2 { count } else { 2 * count };
-    }
     let egg = project_dir().join("egg");
     // Read the pool size without starting a pool in the supervising process.
     let rayon_workers = env::var("RAYON_NUM_THREADS")
@@ -430,12 +442,16 @@ fn compare(args: CompareArgs) -> Result<()> {
         settings,
         completed_cases: Vec::new(),
     };
-    let comparison = if args.rebuild {
-        "rebuild-compare"
-    } else {
-        "scheduler-compare"
-    };
-    let output = output_dir(args.output, comparison)?;
+    let output = output_dir(
+        args.output,
+        if args.direct_rebuild {
+            "direct-rebuild-compare"
+        } else if args.rebuild_cleanup {
+            "rebuild-cleanup-compare"
+        } else {
+            "scheduler-compare"
+        },
+    )?;
     write_manifest(&output, &manifest)?;
     println!("Results: {}", output.display());
     for pass in 1..=manifest.settings.processes {
@@ -512,19 +528,17 @@ fn worker(output: &Path, pass: usize) -> Result<()> {
         for variant in &variants {
             let runner = variant.runner(&workload).run(&workload.rules);
             workload.check_result(&runner);
-            if !manifest.settings.rebuild {
-                let counts = (
-                    runner.iterations.len(),
-                    runner.egraph.total_number_of_nodes(),
-                    runner.egraph.number_of_classes(),
-                );
-                assert_eq!(
-                    *reference.get_or_insert(counts),
-                    counts,
-                    "{case}/{}",
-                    variant.label
-                );
-            }
+            let counts = (
+                (!manifest.settings.direct_rebuild).then_some(runner.iterations.len()),
+                runner.egraph.total_number_of_nodes(),
+                runner.egraph.number_of_classes(),
+            );
+            assert_eq!(
+                *reference.get_or_insert(counts),
+                counts,
+                "{case}/{}",
+                variant.label
+            );
         }
         for round in 0..manifest.settings.warmup_rounds {
             for index in variant_order(variants.len(), round + pass - 1) {
@@ -542,7 +556,7 @@ fn worker(output: &Path, pass: usize) -> Result<()> {
                     pass,
                     round,
                     position,
-                    &manifest.settings,
+                    manifest.settings.direct_rebuild,
                 );
                 let failed = trial.stop_reason != "Saturated";
                 rows.push(trial);
@@ -601,13 +615,13 @@ fn time_trial(
     pass: usize,
     round: usize,
     position: usize,
-    settings: &Settings,
+    direct_comparison: bool,
 ) -> Trial {
     let start = Instant::now();
     let mut runner = variant.runner(workload);
-    if settings.rebuild_phases {
+    if variant.rebuild.is_some() {
         runner = runner.with_hook(|runner| {
-            // Runner has already done its initial rebuild at this point.
+            // Start measuring after Runner's initial rebuild.
             if runner.iterations.is_empty() {
                 runner.egraph.enable_rebuild_phase_timing();
             }
@@ -628,23 +642,32 @@ fn time_trial(
     }
     let [search_ns, apply_ns, rebuild_ns] = seconds.map(|value| (value * 1e9).round() as u64);
     let iterations = runner.iterations.len();
-    let as_ns = |duration: Duration| duration.as_nanos().try_into().unwrap();
-    let batch_merge_ns = variant
-        .rebuild
-        .map(|_| as_ns(runner.egraph.rebuild_batch_merge_time()));
-    let batch_commit_ns = settings
-        .grouped_commit
-        .then(|| as_ns(runner.egraph.rebuild_batch_commit_time()));
-    let class_merge_ns = settings
-        .grouped_commit
-        .then(|| as_ns(runner.egraph.rebuild_class_merge_time()));
     let phase_times = runner.egraph.rebuild_phase_times().unwrap_or_default();
-    let process_unions_ns = settings
-        .rebuild_phases
-        .then(|| as_ns(phase_times.process_unions));
-    let rebuild_classes_ns = settings
-        .rebuild_phases
-        .then(|| as_ns(phase_times.rebuild_classes));
+    let process_unions_ns = variant
+        .rebuild
+        .map(|_| phase_times.process_unions.as_nanos().try_into().unwrap());
+    let rebuild_classes_ns = variant
+        .rebuild
+        .map(|_| phase_times.rebuild_classes.as_nanos().try_into().unwrap());
+    let [
+        propagation_prepare_ns,
+        propagation_worklist_ns,
+        propagation_restore_ns,
+    ] = if direct_comparison {
+        let worklist = if variant.rebuild == Some(RebuildVariant::Original) {
+            phase_times.process_unions
+        } else {
+            phase_times.direct_worklist
+        };
+        [
+            phase_times.direct_prepare,
+            worklist,
+            phase_times.direct_restore,
+        ]
+        .map(|time| Some(time.as_nanos().try_into().unwrap()))
+    } else {
+        [None; 3]
+    };
     let stop_reason = match &runner.stop_reason {
         Some(StopReason::Saturated) => "Saturated".to_owned(),
         reason => format!("{reason:?}"),
@@ -669,11 +692,11 @@ fn time_trial(
         run_ns,
         drop_ns,
         stop_reason,
-        batch_merge_ns,
-        batch_commit_ns,
-        class_merge_ns,
         process_unions_ns,
         rebuild_classes_ns,
+        propagation_prepare_ns,
+        propagation_worklist_ns,
+        propagation_restore_ns,
     }
 }
 
@@ -778,6 +801,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rebuild_cleanup_comparison_uses_three_serial_search_variants() {
+        let cli = Cli::try_parse_from(["bench", "compare", "--rebuild-cleanup", "--list"]).unwrap();
+        assert!(matches!(cli.command, Mode::Compare(args) if args.rebuild_cleanup && args.list));
+        assert!(
+            Cli::try_parse_from(["bench", "compare", "--rebuild-cleanup", "--sweep-chunks"])
+                .is_err()
+        );
+        let settings = Settings {
+            cases: case_ids(false),
+            chunk_sizes: Vec::new(),
+            aa: false,
+            rebuild_cleanup: true,
+            direct_rebuild: false,
+            warmup_rounds: 12,
+            measured_rounds: 60,
+            processes: 1,
+        };
+        let variants = settings.variants();
+        assert!(
+            variants
+                .iter()
+                .all(|v| matches!(v.scheduler, Scheduler::Serial))
+        );
+        assert_eq!(
+            variants
+                .iter()
+                .map(|v| v.rebuild.unwrap())
+                .collect::<Vec<_>>(),
+            [
+                RebuildVariant::Original,
+                RebuildVariant::Cleanup(ClassCleanupMode::ChunkedSerial),
+                RebuildVariant::Cleanup(ClassCleanupMode::ChunkedParallel)
+            ]
+        );
+    }
+
+    #[test]
+    fn direct_rebuild_uses_the_paired_workload_harness() {
+        assert!(Cli::try_parse_from(["bench", "compare", "--direct-rebuild", "--list"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["bench", "compare", "--direct-rebuild", "--rebuild-cleanup"])
+                .is_err()
+        );
+        let case = "congruence/1024";
+        let settings = Settings {
+            cases: vec![case.to_owned()],
+            chunk_sizes: Vec::new(),
+            aa: false,
+            rebuild_cleanup: false,
+            direct_rebuild: true,
+            warmup_rounds: 0,
+            measured_rounds: 6,
+            processes: 1,
+        };
+        let variants = settings.variants();
+        assert_eq!(
+            variants
+                .iter()
+                .map(|mode| mode.label.as_str())
+                .collect::<Vec<_>>(),
+            ["original", "direct_one_worker", "direct_parallel"]
+        );
+        assert_eq!(
+            variants[1].rebuild,
+            Some(RebuildVariant::Direct(NonZeroUsize::MIN))
+        );
+        assert_eq!(
+            variants[2].rebuild,
+            Some(RebuildVariant::Direct(NonZeroUsize::MAX))
+        );
+        let workload = load_case(case).unwrap();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| {
+                workload.check_input();
+                for variant in variants {
+                    assert!(matches!(variant.scheduler, Scheduler::Serial));
+                    let mut runner = variant.runner(&workload);
+                    runner.egraph.enable_rebuild_phase_timing();
+                    let runner = runner.run(&workload.rules);
+                    workload.check_result(&runner);
+                    let phases = runner.egraph.rebuild_phase_times().unwrap();
+                    let direct_total =
+                        phases.direct_prepare + phases.direct_worklist + phases.direct_restore;
+                    if matches!(variant.rebuild, Some(RebuildVariant::Direct(_))) {
+                        assert!(phases.direct_prepare.is_zero());
+                        assert!(!phases.direct_worklist.is_zero());
+                        assert!(phases.direct_restore.is_zero());
+                        assert!(direct_total <= phases.process_unions);
+                    } else {
+                        assert!(direct_total.is_zero());
+                    }
+                }
+            });
+    }
+
+    #[test]
     fn fresh_process_repeats_are_opt_in() {
         let processes = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
             Mode::Compare(args) => args.processes,
@@ -806,40 +928,8 @@ mod tests {
     }
 
     #[test]
-    fn grouped_commits_extend_only_the_opted_in_rebuild_comparison() {
-        assert!(Cli::try_parse_from(["bench", "compare", "--grouped-commit"]).is_err());
-        assert!(
-            Cli::try_parse_from([
-                "bench",
-                "compare",
-                "--rebuild",
-                "--grouped-commit",
-                "--list"
-            ])
-            .is_ok()
-        );
-        let mut settings = Settings {
-            cases: case_ids(false),
-            chunk_sizes: Vec::new(),
-            aa: false,
-            rebuild: true,
-            grouped_commit: false,
-            rebuild_phases: false,
-            warmup_rounds: 12,
-            measured_rounds: 60,
-            processes: 1,
-        };
-        assert_eq!(settings.variants().len(), 3);
-        settings.grouped_commit = true;
-        let variants = settings.variants();
-        assert_eq!(variants[0].rebuild, Some(RebuildMode::Original));
-        assert_eq!(variants[3].grouped_commit, Some(GroupedCommit::Serial));
-        assert_eq!(variants[4].grouped_commit, Some(GroupedCommit::Parallel));
-    }
-
-    #[test]
     fn orders_cover_each_position_and_keep_every_variant() {
-        for (count, cycle) in [(2, 2), (3, 6), (5, 10), (6, 12)] {
+        for (count, cycle) in [(2, 2), (3, 6), (6, 12)] {
             let orders: Vec<Vec<_>> = (0..cycle)
                 .map(|r| variant_order(count, r).collect())
                 .collect();
