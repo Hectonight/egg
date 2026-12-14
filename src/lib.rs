@@ -120,7 +120,7 @@ impl core::fmt::Display for Id {
 pub(crate) use {explain::Explain, unionfind::UnionFind};
 
 #[cfg(feature = "parallel")]
-pub use egraph::{ClassCleanupMode, GroupedCommit, RebuildMode, RebuildPhaseTimes};
+pub use egraph::{ClassCleanupMode, RebuildPhaseTimes};
 
 pub use {
     eclass::EClass,

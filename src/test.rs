@@ -273,7 +273,6 @@ macro_rules! test_fn {
         $(#[$meta:meta])*
         $name:ident, $rules:expr,
         $(runner = $runner:expr,)?
-        $(benchmark = $benchmark:path,)?
         $start:literal
         =>
         $($goal:literal),+ $(,)?
@@ -283,13 +282,11 @@ macro_rules! test_fn {
     $(#[$meta])*
     #[test]
     pub fn $name() {
-        let runner = None $(.or(Some($runner)))?;
-        $(let runner = Some($benchmark(runner.unwrap_or_default()));)?
         // NOTE this is no longer needed, we always check
         let check = true;
         $crate::test::test_runner(
             stringify!($name),
-            runner,
+            None $(.or(Some($runner)))?,
             &$rules,
             $start.parse().unwrap(),
             &[$( $goal.parse().unwrap() ),+],

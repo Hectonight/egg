@@ -152,12 +152,11 @@ where
             eprintln!(
                 "egg benchmark: direct rebuild is unavailable with explanations or deterministic ordering. Using serial propagation."
             );
-            runner.egraph =
-                core::mem::take(&mut runner.egraph).with_rebuild_mode(RebuildMode::Original);
+            runner.egraph = core::mem::take(&mut runner.egraph).without_direct_rebuild();
         } else if let Some(mode) = options.rebuild {
             let graph = core::mem::take(&mut runner.egraph);
             runner.egraph = match mode {
-                Rebuild::Serial => graph.with_rebuild_mode(RebuildMode::Original),
+                Rebuild::Serial => graph.without_direct_rebuild(),
                 Rebuild::Direct => graph.with_direct_rebuild(),
                 Rebuild::DirectOneWorker => {
                     graph.with_direct_rebuild_worker_limit(NonZeroUsize::MIN)

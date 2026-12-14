@@ -24,7 +24,7 @@ Usage: ./run-benchmarks.sh [--cpus LIST] [Cargo bench options] [-- Criterion opt
   BENCH_CHUNK_SIZE     Candidates per chunk (default: 512).
   BENCH_MANIFEST       Criterion Cargo manifest (default: egg-benchmarks/Cargo.toml).
 
-Example: ./run-benchmarks.sh --cpus 0,2,4,6 compare --case skewed/8192
+Example: ./run-benchmarks.sh --cpus 0,2,4,6 compare --search --case skewed/8192
 EOF
     exit 0
 fi

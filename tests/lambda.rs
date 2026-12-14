@@ -1,5 +1,5 @@
 #![cfg(feature = "std")]
-use egg::{rewrite as rw, *};
+use egg::{rewrite as rw, test::configure_benchmark, *};
 use rustc_hash::FxHashSet as HashSet;
 
 define_language! {
@@ -200,7 +200,7 @@ impl Applier<Lambda, LambdaAnalysis> for CaptureAvoid {
 
 egg::test_fn! {
     lambda_under, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(lam x (+ 4
                (app (lam y (var y))
                     4)))"
@@ -212,7 +212,7 @@ egg::test_fn! {
 
 egg::test_fn! {
     lambda_if_elim, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(if (= (var a) (var b))
          (+ (var a) (var a))
          (+ (var a) (var b)))"
@@ -222,7 +222,7 @@ egg::test_fn! {
 
 egg::test_fn! {
     lambda_let_simple, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(let x 0
      (let y 1
      (+ (var x) (var y))))"
@@ -236,21 +236,21 @@ egg::test_fn! {
 egg::test_fn! {
     #[should_panic(expected = "Could not prove goal 0")]
     lambda_capture, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(let x 1 (lam x (var x)))" => "(lam x 1)"
 }
 
 egg::test_fn! {
     #[should_panic(expected = "Could not prove goal 0")]
     lambda_capture_free, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(let y (+ (var x) (var x)) (lam x (var y)))" => "(lam x (+ (var x) (var x)))"
 }
 
 egg::test_fn! {
     #[should_panic(expected = "Could not prove goal 0")]
     lambda_closure_not_seven, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(let five 5
      (let add-five (lam x (+ (var x) (var five)))
      (let five 6
@@ -261,7 +261,7 @@ egg::test_fn! {
 
 egg::test_fn! {
     lambda_compose, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(let compose (lam f (lam g (lam x (app (var f)
                                        (app (var g) (var x))))))
      (let add1 (lam y (+ (var y) 1))
@@ -275,13 +275,13 @@ egg::test_fn! {
 
 egg::test_fn! {
     lambda_if_simple, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(if (= 1 1) 7 9)" => "7"
 }
 
 egg::test_fn! {
     lambda_compose_many, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(let compose (lam f (lam g (lam x (app (var f)
                                        (app (var g) (var x))))))
      (let add1 (lam y (+ (var y) 1))
@@ -300,11 +300,12 @@ egg::test_fn! {
     #[cfg(not(debug_assertions))]
     #[cfg_attr(feature = "test-explanations", ignore)]
     lambda_function_repeat, rules(),
-    runner = Runner::default()
-        .with_time_limit(std::time::Duration::from_secs(20))
-        .with_node_limit(150_000)
-        .with_iter_limit(60),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(
+        Runner::default()
+            .with_time_limit(std::time::Duration::from_secs(20))
+            .with_node_limit(150_000)
+            .with_iter_limit(60),
+    ),
     "(let compose (lam f (lam g (lam x (app (var f)
                                        (app (var g) (var x))))))
      (let repeat (fix repeat (lam fun (lam n
@@ -324,7 +325,7 @@ egg::test_fn! {
 
 egg::test_fn! {
     lambda_if, rules(),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(Runner::default()),
     "(let zeroone (lam x
         (if (= (var x) 0)
             0
@@ -341,10 +342,11 @@ egg::test_fn! {
     #[cfg(not(debug_assertions))]
     #[cfg_attr(feature = "test-explanations", ignore)]
     lambda_fib, rules(),
-    runner = Runner::default()
-        .with_iter_limit(60)
-        .with_node_limit(500_000),
-    benchmark = egg::test::configure_benchmark,
+    runner = configure_benchmark(
+        Runner::default()
+            .with_iter_limit(60)
+            .with_node_limit(500_000),
+    ),
     "(let fib (fix fib (lam n
         (if (= (var n) 0)
             0
@@ -413,6 +415,6 @@ fn lambda_ematching_bench() {
         "(lam ?fresh (let ?v1 ?e (let ?v2 (var ?fresh) ?body)))",
     ];
 
-    let runner = egg::test::configure_benchmark(Runner::default().with_scheduler(SimpleScheduler));
+    let runner = configure_benchmark(Runner::default().with_scheduler(SimpleScheduler));
     egg::test::bench_egraph_with_runner("lambda", rules(), exprs, extra_patterns, runner);
 }

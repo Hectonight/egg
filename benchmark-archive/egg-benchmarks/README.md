@@ -2,17 +2,17 @@
 
 ## Paired scheduler comparison
 
-From `final_project`, use `compare` for the scheduler study. The default suite runs all six workload families at **8,192, 16,384, and 32,768 starting matches**, for 18 cases total. The size in each ID counts successful starting matches. `late_rejection` adds three decoys per match, so its largest case has 131,072 initial candidates across its rules. The launcher uses four Rayon workers on logical CPUs `4,6,8,10` and chunks of up to 512 candidates.
+From `final_project`, use `compare --search` for the scheduler study. The default suite runs all six workload families at **8,192, 16,384, and 32,768 starting matches**, for 18 cases total. The size in each ID counts successful starting matches. `late_rejection` adds three decoys per match, so its largest case has 131,072 initial candidates across its rules. The launcher uses four Rayon workers on logical CPUs `4,6,8,10` and chunks of up to 512 candidates.
 
 ```bash
-./run-benchmarks.sh compare
-./run-benchmarks.sh compare --processes 3
-./run-benchmarks.sh compare --list
-./run-benchmarks.sh compare --list --all-sizes
-./run-benchmarks.sh compare --case skewed/32768 --case deep_patterns/8192 --chunk-size 256
-./run-benchmarks.sh compare --sweep-chunks
-./run-benchmarks.sh compare --aa --case balanced/8192
-./run-benchmarks.sh compare --smoke
+./run-benchmarks.sh compare --search
+./run-benchmarks.sh compare --search --processes 3
+./run-benchmarks.sh compare --search --list
+./run-benchmarks.sh compare --search --list --all-sizes
+./run-benchmarks.sh compare --search --case skewed/32768 --case deep_patterns/8192 --chunk-size 256
+./run-benchmarks.sh compare --search --sweep-chunks
+./run-benchmarks.sh compare --search --aa --case balanced/8192
+./run-benchmarks.sh compare --search --smoke
 ```
 
 `--case` selects exact IDs and can be repeated. Use `--all-sizes` to include the smaller cases. `--sweep-chunks` measures 128, 256, 512, and 1,024 alongside the two controls in each round. `--aa` compares two identical serial entries. `--smoke` validates and runs one order cycle in one process. `--output` selects a new output directory. `BENCH_CPUS`, `RAYON_NUM_THREADS`, and `BENCH_CHUNK_SIZE` work with `compare`. An explicit `--chunk-size` takes precedence over the environment.
@@ -43,7 +43,7 @@ Omit the case flags for all 18 cases. This compares the original cleanup, serial
 
 This compares original rebuild, direct rebuild with one worker, and direct rebuild with the Rayon pool (four workers by default). All three use serial search, serial rewrite application, and original class cleanup. Results go under `benchmark-results/` with the usual manifest and paired CSVs. The summary adds the median paired savings for congruence propagation and reports whole-rebuild and full-run savings.
 
-The final console table and trial CSV time the worklist inside runner iterations. The conversion columns are retained for comparison with earlier runs. They are zero with persistent storage. Direct rebuild selects lockable class records, atomic parent links, and a sharded memo during runner setup and reuses them across rewrites and rebuilds. Merged-away slots stay empty so workers can hold references to the class map while processing other entries.
+The final console table and trial CSV time the worklist inside runner iterations. Direct rebuild selects lockable class records, atomic parent links, and a sharded memo during runner setup and reuses them across rewrites and rebuilds. Merged-away slots stay empty so workers can hold references to the class map while processing other entries.
 
 ## Profile a scheduler
 
@@ -75,8 +75,8 @@ From `final_project`, run `./run-benchmarks.sh` to run both original Criterion t
 Pass `--cpus` before `compare`, `profile`, or the Cargo bench options. Use `lscpu -e=CPU,CORE,SOCKET,MAXMHZ` to find logical CPU IDs on separate physical cores. The `--cpus` option takes precedence over `BENCH_CPUS`. The launcher uses four Rayon workers by default. Set `RAYON_NUM_THREADS` if you want a different worker count.
 
 ```bash
-./run-benchmarks.sh --cpus 0,2,4,6 compare --case balanced/8192
-./run-benchmarks.sh --cpus none compare --smoke --case balanced/8192
+./run-benchmarks.sh --cpus 0,2,4,6 compare --search --case balanced/8192
+./run-benchmarks.sh --cpus none compare --search --smoke --case balanced/8192
 ```
 
 Replace `0,2,4,6` with CPU IDs from your machine. Use `none` for normal OS thread placement. For same-machine scheduler comparisons, use the same CPU list for serial and parallel. Use distinct Criterion baseline names when changing the CPU list or worker count.

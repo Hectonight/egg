@@ -18,7 +18,7 @@ impl<L: Language + Send + Sync> EGraph<L, ()> {
 
     /// Opts into direct rebuild with a cap on the number of worklist workers.
     pub fn with_direct_rebuild_worker_limit(self, limit: NonZeroUsize) -> Self {
-        let mut graph = self.with_rebuild_mode(RebuildMode::Original);
+        let mut graph = self;
         graph.class_cleanup = None;
         if !cfg!(feature = "deterministic") {
             graph.memo.enable_shards();
@@ -368,7 +368,7 @@ mod tests {
         assert_eq!(restored.rebuild(), 0);
         assert_eq!(restored.lookup_expr(&expr), Some(root));
 
-        let graph = graph.with_rebuild_mode(RebuildMode::Original);
+        let graph = graph.without_direct_rebuild();
         assert!(matches!(graph.memo, Memo::Flat(_)));
         assert!(matches!(graph.classes, Classes::Flat(_)));
         assert_eq!(graph.lookup_expr(&expr), Some(root));
@@ -466,11 +466,6 @@ mod tests {
         ));
         assert_eq!(graph.rebuild(), 1);
         assert_eq!(graph.find(fa), graph.find(fb));
-        assert!(
-            graph
-                .with_rebuild_mode(RebuildMode::Original)
-                .direct_rebuild
-                .is_none()
-        );
+        assert!(graph.without_direct_rebuild().direct_rebuild.is_none());
     }
 }

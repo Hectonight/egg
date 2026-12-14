@@ -58,6 +58,9 @@ struct CompareArgs {
     /// Compare two identical serial configurations.
     #[arg(long)]
     aa: bool,
+    /// Compare rewrite search schedulers (the default comparison).
+    #[arg(long, conflicts_with_all = ["rebuild_cleanup", "direct_rebuild"])]
+    search: bool,
     /// Compare class cleanup modes using the serial rewrite scheduler.
     #[arg(long, conflicts_with_all = ["aa", "chunk_size", "sweep_chunks"])]
     rebuild_cleanup: bool,
@@ -155,11 +158,7 @@ struct Trial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rebuild_classes_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    propagation_prepare_ns: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     propagation_worklist_ns: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    propagation_restore_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -649,25 +648,14 @@ fn time_trial(
     let rebuild_classes_ns = variant
         .rebuild
         .map(|_| phase_times.rebuild_classes.as_nanos().try_into().unwrap());
-    let [
-        propagation_prepare_ns,
-        propagation_worklist_ns,
-        propagation_restore_ns,
-    ] = if direct_comparison {
+    let propagation_worklist_ns = direct_comparison.then(|| {
         let worklist = if variant.rebuild == Some(RebuildVariant::Original) {
             phase_times.process_unions
         } else {
             phase_times.direct_worklist
         };
-        [
-            phase_times.direct_prepare,
-            worklist,
-            phase_times.direct_restore,
-        ]
-        .map(|time| Some(time.as_nanos().try_into().unwrap()))
-    } else {
-        [None; 3]
-    };
+        worklist.as_nanos().try_into().unwrap()
+    });
     let stop_reason = match &runner.stop_reason {
         Some(StopReason::Saturated) => "Saturated".to_owned(),
         reason => format!("{reason:?}"),
@@ -694,9 +682,7 @@ fn time_trial(
         stop_reason,
         process_unions_ns,
         rebuild_classes_ns,
-        propagation_prepare_ns,
         propagation_worklist_ns,
-        propagation_restore_ns,
     }
 }
 
@@ -885,15 +871,11 @@ mod tests {
                     let runner = runner.run(&workload.rules);
                     workload.check_result(&runner);
                     let phases = runner.egraph.rebuild_phase_times().unwrap();
-                    let direct_total =
-                        phases.direct_prepare + phases.direct_worklist + phases.direct_restore;
                     if matches!(variant.rebuild, Some(RebuildVariant::Direct(_))) {
-                        assert!(phases.direct_prepare.is_zero());
                         assert!(!phases.direct_worklist.is_zero());
-                        assert!(phases.direct_restore.is_zero());
-                        assert!(direct_total <= phases.process_unions);
+                        assert!(phases.direct_worklist <= phases.process_unions);
                     } else {
-                        assert!(direct_total.is_zero());
+                        assert!(phases.direct_worklist.is_zero());
                     }
                 }
             });

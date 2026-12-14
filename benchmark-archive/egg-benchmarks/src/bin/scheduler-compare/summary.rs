@@ -178,7 +178,7 @@ pub fn write(output: &Path, settings: &Settings) -> Result<()> {
     let variants = settings.variants();
     let labels: BTreeSet<_> = variants.iter().map(|v| v.label.as_str()).collect();
     let mut all_rounds = BTreeMap::new();
-    let mut propagation_phases: BTreeMap<_, [Vec<f64>; 3]> = BTreeMap::new();
+    let mut worklist_samples: BTreeMap<_, Vec<f64>> = BTreeMap::new();
     for pass in 1..=settings.processes {
         let mut input = csv::Reader::from_path(output.join(format!("trials-{pass}.csv")))?;
         for trial in input.deserialize::<Trial>() {
@@ -193,21 +193,13 @@ pub fn write(output: &Path, settings: &Settings) -> Result<()> {
             {
                 return Err("unexpected trial in raw data".into());
             }
-            match [
-                trial.propagation_prepare_ns,
-                trial.propagation_worklist_ns,
-                trial.propagation_restore_ns,
-            ] {
-                [Some(prepare), Some(worklist), Some(restore)] if settings.direct_rebuild => {
-                    let samples = propagation_phases
-                        .entry((trial.case.clone(), trial.scheduler.clone()))
-                        .or_default();
-                    for (phase, value) in samples.iter_mut().zip([prepare, worklist, restore]) {
-                        phase.push(value as f64 / 1_000_000.0);
-                    }
-                }
-                [None, None, None] => (),
-                _ => return Err("incomplete or unexpected propagation timing breakdown".into()),
+            match trial.propagation_worklist_ns {
+                Some(worklist) if settings.direct_rebuild => worklist_samples
+                    .entry((trial.case.clone(), trial.scheduler.clone()))
+                    .or_default()
+                    .push(worklist as f64 / 1_000_000.0),
+                None => (),
+                _ => return Err("unexpected propagation worklist timing".into()),
             }
             let trials = all_rounds
                 .entry((trial.case.clone(), pass, trial.round))
@@ -335,23 +327,16 @@ pub fn write(output: &Path, settings: &Settings) -> Result<()> {
     output.flush()?;
     drop(output);
     fs::rename(staging, destination)?;
-    if !propagation_phases.is_empty() {
-        println!("\nPropagation phases (median ms per trial)");
-        println!(
-            "{:24} {:32} {:>12} {:>12} {:>12}",
-            "Workload", "Rebuild mode", "Convert in", "Worklist", "Convert out"
-        );
+    if !worklist_samples.is_empty() {
+        println!("\nPropagation worklist (median ms per trial)");
+        println!("{:24} {:32} {:>12}", "Workload", "Rebuild mode", "Worklist");
         for case in &settings.cases {
             for variant in &variants {
                 if let Some(samples) =
-                    propagation_phases.remove(&(case.clone(), variant.label.clone()))
+                    worklist_samples.remove(&(case.clone(), variant.label.clone()))
                 {
-                    let [prepare, worklist, restore] =
-                        samples.map(|values| distribution(values.into_iter()).median);
-                    println!(
-                        "{case:24} {:32} {prepare:12.3} {worklist:12.3} {restore:12.3}",
-                        variant.label
-                    );
+                    let worklist = distribution(samples.into_iter()).median;
+                    println!("{case:24} {:32} {worklist:12.3}", variant.label);
                 }
             }
         }
@@ -423,9 +408,7 @@ mod tests {
         assert_eq!(summary.process_unions_saved_median_pct, Some(Some(50.0)));
         assert_eq!(summary.rebuild_saved_median_pct, Some(25.0));
 
-        contender.propagation_prepare_ns = Some(1);
         contender.propagation_worklist_ns = Some(3);
-        contender.propagation_restore_ns = Some(1);
         let mut raw = csv::Writer::from_writer(Vec::new());
         raw.serialize(&contender).unwrap();
         let bytes = raw.into_inner().unwrap();
@@ -437,14 +420,27 @@ mod tests {
                 .iter()
                 .skip(17)
                 .collect::<Vec<_>>(),
-            [
-                "propagation_prepare_ns",
-                "propagation_worklist_ns",
-                "propagation_restore_ns"
-            ]
+            ["propagation_worklist_ns"]
         );
         let saved: Trial = reader.deserialize().next().unwrap().unwrap();
         assert_eq!(saved.propagation_worklist_ns, Some(3));
+    }
+
+    #[test]
+    fn direct_trials_with_legacy_conversion_columns_still_load() {
+        let legacy = concat!(
+            "pass,case,round,position,scheduler,chunk_size,iterations,setup_ns,search_ns,",
+            "apply_ns,rebuild_ns,other_run_ns,run_ns,drop_ns,stop_reason,process_unions_ns,",
+            "rebuild_classes_ns,propagation_prepare_ns,propagation_worklist_ns,propagation_restore_ns\n",
+            "1,congruence/32768,1,1,direct_parallel,,2,1,100,30,60,10,200,1,Saturated,20,40,5,10,5\n",
+        );
+        let trial: Trial = csv::Reader::from_reader(legacy.as_bytes())
+            .deserialize()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(trial.process_unions_ns, Some(20));
+        assert_eq!(trial.propagation_worklist_ns, Some(10));
     }
 
     #[test]
