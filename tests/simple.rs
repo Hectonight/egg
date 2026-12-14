@@ -70,3 +70,28 @@ fn runner_reports_elapsed_time() {
 
     assert!(runner.report().total_time > 0.0);
 }
+
+#[cfg(all(feature = "parallel", not(feature = "deterministic")))]
+#[test]
+fn direct_rebuild_memo_size_enforces_node_limit_after_apply() {
+    let mut graph = EGraph::<SymbolLang, ()>::default().with_direct_rebuild();
+    graph.add(SymbolLang::leaf("a"));
+    let rules = [rewrite!("wrap-a"; "a" => "(f a)")];
+
+    let run = |limit| {
+        Runner::default()
+            .with_egraph(graph.clone())
+            .with_node_limit(limit)
+            .run(&rules)
+    };
+    let at_limit = run(2);
+    assert!(matches!(at_limit.stop_reason, Some(StopReason::Saturated)));
+    assert_eq!(at_limit.egraph.total_size(), 2);
+
+    let exceeded = run(1);
+    assert!(matches!(
+        exceeded.stop_reason,
+        Some(StopReason::NodeLimit(2))
+    ));
+    assert_eq!(exceeded.egraph.total_size(), 2);
+}

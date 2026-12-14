@@ -1,4 +1,5 @@
 use super::classes::LockedClasses;
+use super::memo::MemoWriter;
 use super::*;
 use crate::unionfind::AtomicParents;
 use core::num::NonZeroUsize;
@@ -41,9 +42,9 @@ impl<L: Language + Send + Sync> EGraph<L, ()> {
         let classes = classes.locked();
         let unionfind = self.unionfind.atomic_parents();
         let work = Worklist::new(core::mem::take(&mut self.pending));
-        let memo = &self.memo;
+        let memo = self.memo.parallel_writes();
         let nodes = &self.nodes;
-        let run = || process_pending(&unionfind, &classes, nodes, memo, work.pop());
+        let run = || process_pending(&unionfind, &classes, nodes, memo.worker(), work.pop());
         let workers = if limit.get() == 1 {
             1
         } else {
@@ -63,6 +64,7 @@ impl<L: Language + Send + Sync> EGraph<L, ()> {
             });
             local + merged.into_inner()
         };
+        drop(memo);
         self.pending = work.state.into_inner().unwrap().pending;
         debug_assert!(self.pending.is_empty());
         classes.finish(merged);
@@ -77,7 +79,7 @@ fn process_pending<L: Language>(
     unionfind: &AtomicParents<'_>,
     classes: &LockedClasses<'_, EClass<L, ()>>,
     nodes: &[L],
-    memo: &Memo<L>,
+    mut memo: MemoWriter<'_, L>,
     mut next: Option<(Id, ActiveJob<'_>)>,
 ) -> usize {
     let mut parents = Vec::new();
@@ -88,7 +90,7 @@ fn process_pending<L: Language>(
         // parent. The old root ID cannot overwrite the key for the new root.
         // Collisions on the old key still represent a valid equivalence.
         node.update_children(|child| unionfind.find(child));
-        let previous = memo.insert_shared(node, id);
+        let previous = memo.insert(node, id);
         if let Some(previous) = previous {
             let (_, result) = unionfind.merge_with(
                 previous,
@@ -304,17 +306,17 @@ mod tests {
         let work = Worklist::new(vec![parent, a]);
         let (_, merging_child) = work.pop().unwrap();
         graph.memo.enable_shards();
-        let memo = &graph.memo;
+        let memo = graph.memo.parallel_writes();
         let (canonicalized, read) = mpsc::channel();
         let (resume, wait) = mpsc::channel();
         let propagated = thread::scope(|scope| {
-            let (uf, classes, work, nodes) = (&uf, &classes, &work, &graph.nodes);
+            let (uf, classes, work, memo, nodes) = (&uf, &classes, &work, &memo, &graph.nodes);
             let worker = scope.spawn(move || {
                 AFTER_CANONICALIZE.set(Some(Box::new(move || {
                     canonicalized.send(()).unwrap();
                     wait.recv().unwrap();
                 })));
-                process_pending(uf, classes, nodes, memo, work.pop())
+                process_pending(uf, classes, nodes, memo.worker(), work.pop())
             });
             read.recv().unwrap();
             let (_, parents) = uf.merge_with(
@@ -332,8 +334,10 @@ mod tests {
             );
             let next = merging_child.finish_and_pop(&mut parents.unwrap());
             resume.send(()).unwrap();
-            process_pending(uf, classes, nodes, memo, next) + worker.join().unwrap()
+            process_pending(uf, classes, nodes, memo.worker(), next) + worker.join().unwrap()
         });
+        drop(memo);
+        assert_eq!(graph.memo.len(), graph.memo.actual_len());
         assert_eq!(uf.find(parent), uf.find(other_parent));
         classes.finish(propagated + 1);
         assert_eq!(graph.classes.len(), 2);
@@ -350,7 +354,7 @@ mod tests {
         let expr = "(f (g a) b)".parse().unwrap();
         let root = graph.add_expr(&expr);
         graph.rebuild();
-        assert!(matches!(graph.memo, Memo::Sharded(_)));
+        assert!(matches!(graph.memo, Memo::Sharded { .. }));
         assert!(matches!(graph.classes, Classes::Live(_)));
         assert_eq!(graph.clone().lookup_expr(&expr), Some(root));
 
@@ -409,6 +413,7 @@ mod tests {
                 for _ in 0..6 {
                     let mut direct = pending.clone().with_direct_rebuild_worker_limit(limit);
                     assert_eq!(direct.rebuild(), expected);
+                    assert_eq!(direct.total_size(), direct.memo.actual_len());
                     assert_eq!(direct.number_of_classes(), original.number_of_classes());
                     assert!(direct.check_memo());
                     let mut roots = HashMap::default();

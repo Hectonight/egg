@@ -8,6 +8,9 @@ use std::{fmt::Display, fs::File, io::Write, path::PathBuf};
 
 use crate::*;
 
+mod benchmark_options;
+pub use benchmark_options::{configure_benchmark, configure_unit_benchmark};
+
 pub fn env_var<T>(s: &str) -> Option<T>
 where
     T: std::str::FromStr,
@@ -130,10 +133,31 @@ fn percentile(k: f64, data: &[u128]) -> u128 {
 }
 
 pub fn bench_egraph<L, N>(
+    name: &str,
+    rules: Vec<Rewrite<L, N>>,
+    exprs: &[&str],
+    extra_patterns: &[&str],
+) -> EGraph<L, N>
+where
+    L: Language + FromOp + 'static + Display,
+    N: Analysis<L> + Default + 'static,
+{
+    bench_egraph_with_runner(
+        name,
+        rules,
+        exprs,
+        extra_patterns,
+        Runner::default().with_scheduler(SimpleScheduler),
+    )
+}
+
+/// Benchmark pattern searches after building the graph with the supplied runner.
+pub fn bench_egraph_with_runner<L, N>(
     _name: &str,
     rules: Vec<Rewrite<L, N>>,
     exprs: &[&str],
     extra_patterns: &[&str],
+    runner: Runner<L, N, ()>,
 ) -> EGraph<L, N>
 where
     L: Language + FromOp + 'static + Display,
@@ -170,8 +194,7 @@ where
         iter_limit, node_limit, time_limit
     );
 
-    let mut runner = Runner::default()
-        .with_scheduler(SimpleScheduler)
+    let mut runner = runner
         .with_hook(move |runner| {
             let n_nodes = runner.egraph.total_number_of_nodes();
             eprintln!("Iter {}, {} nodes", runner.iterations.len(), n_nodes);
@@ -250,6 +273,7 @@ macro_rules! test_fn {
         $(#[$meta:meta])*
         $name:ident, $rules:expr,
         $(runner = $runner:expr,)?
+        $(benchmark = $benchmark:path,)?
         $start:literal
         =>
         $($goal:literal),+ $(,)?
@@ -259,11 +283,13 @@ macro_rules! test_fn {
     $(#[$meta])*
     #[test]
     pub fn $name() {
+        let runner = None $(.or(Some($runner)))?;
+        $(let runner = Some($benchmark(runner.unwrap_or_default()));)?
         // NOTE this is no longer needed, we always check
         let check = true;
         $crate::test::test_runner(
             stringify!($name),
-            None $(.or(Some($runner)))?,
+            runner,
             &$rules,
             $start.parse().unwrap(),
             &[$( $goal.parse().unwrap() ),+],

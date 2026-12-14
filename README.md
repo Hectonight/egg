@@ -86,3 +86,32 @@ Example:
 EGG_BENCH_CSV=math.csv cargo test --test math --release -- --nocapture --test --test-threads=1
 ```
 
+The math and lambda suites accept independent benchmark options with
+`--features parallel`. When an option is unset, the test keeps its usual mode.
+
+| Variable | Values |
+| --- | --- |
+| `EGG_SEARCH` | `serial`, `chunked` |
+| `EGG_REBUILD` | `serial`, `direct`, `direct-one-worker` |
+| `EGG_CLEANUP` | `serial`, `chunked-serial`, `parallel` |
+
+For example, run the unit-analysis association test with all three enabled:
+
+```bash
+RAYON_NUM_THREADS=4 EGG_SEARCH=chunked EGG_REBUILD=direct EGG_CLEANUP=parallel \
+  EGG_SEARCH_MIN_CANDIDATES=32 EGG_SEARCH_CHUNK_SIZE=16 \
+  EGG_BENCH_CSV=math-parallel.csv cargo test --release --features parallel \
+  --test math math_associate_adds -- --nocapture --test-threads=1
+```
+
+Direct rebuild requires unit analysis. Tests with custom analyses, such as
+constant folding in the math suite, report a fallback to serial propagation
+while still honoring the search and cleanup settings. Explanations and
+deterministic builds also use serial propagation. For an equivalent serial
+search comparison, set `EGG_SEARCH=serial` to use `SimpleScheduler`.
+Chunked search defaults to a minimum of 256 candidates and chunks of 512.
+The example lowers both values for the small association test. Parallel class
+cleanup uses the original cleanup below 2,048 classes. The
+standalone `ematching_bench` tests apply these options to graph construction.
+Their per-pattern timing loop still uses serial matching.
+
