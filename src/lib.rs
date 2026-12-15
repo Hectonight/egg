@@ -119,6 +119,10 @@ impl core::fmt::Display for Id {
 
 pub(crate) use {explain::Explain, unionfind::UnionFind};
 
+#[cfg(feature = "test-toggle-scratch-reuse")]
+#[doc(hidden)]
+pub use pattern::set_matcher_scratch_reuse_for_current_thread;
+
 #[cfg(feature = "parallel")]
 pub use egraph::{ClassCleanupMode, RebuildPhaseTimes};
 

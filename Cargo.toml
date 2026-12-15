@@ -71,6 +71,8 @@ wasm-bindgen = ["quanta"]
 
 # private features for testing
 test-explanations = []
+test-no-scratch-reuse = []
+test-toggle-scratch-reuse = ["std"]
 
 [package.metadata.docs.rs]
 all-features = true

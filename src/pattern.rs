@@ -292,6 +292,17 @@ pub struct SearchMatches<'a, L: Language> {
     pub ast: Option<Cow<'a, PatternAst<L>>>,
 }
 
+#[cfg(feature = "test-toggle-scratch-reuse")]
+std::thread_local! {
+    static REUSE_MATCHER_SCRATCH: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+}
+
+#[cfg(feature = "test-toggle-scratch-reuse")]
+#[doc(hidden)]
+pub fn set_matcher_scratch_reuse_for_current_thread(enabled: bool) {
+    REUSE_MATCHER_SCRATCH.set(enabled);
+}
+
 impl<L: Language> Pattern<L> {
     /// Return the root operator's discriminant, or `None` for a variable root.
     pub(crate) fn root_operator(&self) -> Option<L::Discriminant> {
@@ -303,7 +314,7 @@ impl<L: Language> Pattern<L> {
 
     /// Match the full pattern against the supplied e-classes in order.
     ///
-    /// Reuse one matcher across candidates and return at most `limit`
+    /// Normally reuse one matcher across candidates and return at most `limit`
     /// substitutions in total, grouped by e-class.
     pub(crate) fn search_eclasses_with_limit<A: Analysis<L>>(
         &self,
@@ -311,6 +322,14 @@ impl<L: Language> Pattern<L> {
         eclasses: impl IntoIterator<Item = Id>,
         limit: usize,
     ) -> Vec<SearchMatches<'_, L>> {
+        let disabled = cfg!(feature = "test-no-scratch-reuse");
+        #[cfg(feature = "test-toggle-scratch-reuse")]
+        let disabled = disabled || !REUSE_MATCHER_SCRATCH.get();
+        if disabled {
+            return rewrite::search_eclasses_with_limit(eclasses, limit, |id, limit| {
+                self.search_eclass_with_limit(egraph, id, limit)
+            });
+        }
         let mut machine = machine::Machine::default();
         rewrite::search_eclasses_with_limit(eclasses, limit, |id, limit| {
             self.search_eclass_with_machine(egraph, id, limit, &mut machine)
